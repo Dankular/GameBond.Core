@@ -61,6 +61,8 @@ type Session struct {
 	stats      SessionStats
 	peer       [16]byte
 	hasPeer    bool
+	replEpoch  [16]byte
+	replRev    uint64
 }
 
 func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
