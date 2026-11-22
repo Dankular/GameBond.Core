@@ -277,3 +277,40 @@ func compatibleReorderConfig(source, destination ReorderConfig) bool {
 		source.Timeout >= 0 && source.Timeout <= 250*time.Millisecond &&
 		source.UDPTimeout >= 0 && source.UDPTimeout <= 250*time.Millisecond
 }
+
+// FailoverStateMismatch names the first compatibility check that would make RestoreFailoverState or
+// ApplyFailoverStateDelta refuse state, or "" if the header checks pass. It exists so an exit can report why a
+// warmed standby is not accepting replication instead of counting an anonymous rejection.
+func (s *Session) FailoverStateMismatch(state SessionFailoverState) string {
+	if s == nil || s.Receiver == nil || s.Receiver.codec == nil || s.Sender == nil || s.Receiver.reorder == nil {
+		return "no-session"
+	}
+	optionsHash, err := recoveryOptionsHash(s.options)
+	switch {
+	case err != nil:
+		return "options-hash-error"
+	case state.Version != sessionStateVersion:
+		return "version"
+	case !s.Receiver.handshake.hasPeer:
+		return "no-client-handshake"
+	case state.Session != s.Receiver.codec.Session:
+		return "session-id"
+	case state.KeyFingerprint != sha256.Sum256(s.Receiver.codec.key[:]):
+		return "key"
+	case state.ClientIP != s.options.ClientIP.String():
+		return "client-ip"
+	case state.OptionsHash != optionsHash:
+		return "options-hash"
+	case state.MTU != s.options.MTU:
+		return "mtu"
+	case state.L2 != s.options.L2 || state.L2FrameMTU != s.options.L2FrameMTU:
+		return "l2"
+	case len(state.DeviceIPs) != len(s.options.DeviceIPs):
+		return "device-ips"
+	case !compatibleReorderConfig(state.Reorder.Config, s.Receiver.reorder.config):
+		return "reorder-config"
+	case !state.Full && (state.Epoch != s.replEpoch || state.BaseRevision != s.replRev):
+		return "delta-base"
+	}
+	return ""
+}
