@@ -40,6 +40,14 @@ type lineSim struct {
 	gameFirst map[uint32]time.Time
 	nextTick  time.Time
 	gameNext  time.Time
+
+	// numbered bulk: the first 8 payload bytes carry a counter so a test can tell which
+	// packets arrived (seqOn), and how many were sent (bulkSent).
+	seqOn    bool
+	srv      *Sender // the exit's sender, when serverRepair is on: it asks for holes and answers repairs
+	seqUDP   bool // numbered packets are UDP (no repair cache, parity only) instead of TCP
+	bulkSent uint64
+	seqSeen  map[uint64]int
 }
 
 func newLineSim(t testing.TB, mbps []float64, delay []time.Duration, stripeMbps float64, initial int, policy bool) *lineSim {
@@ -61,8 +69,14 @@ func newLineSim(t testing.TB, mbps []float64, delay []time.Duration, stripeMbps 
 		t.Fatal(err)
 	}
 	sender.SetStripeAbove(stripeMbps)
+	var srv *Sender
+	if lineSimServerSender {
+		if srv, err = NewSender(sr, maxRate/4, maxRate*2); err != nil {
+			t.Fatal(err)
+		}
+	}
 	n := len(mbps)
-	s := &lineSim{t: t, cr: cr, sr: sr, sender: sender, now: time.Unix(9000, 0), mbps: mbps, delay: delay, policy: policy,
+	s := &lineSim{t: t, cr: cr, sr: sr, sender: sender, srv: srv, now: time.Unix(9000, 0), mbps: mbps, delay: delay, policy: policy,
 		server:  netip.MustParseAddrPort("203.0.113.1:4433"),
 		src:     make([]netip.AddrPort, n),
 		jitter:  make([]time.Duration, n),
@@ -82,6 +96,11 @@ func newLineSim(t testing.TB, mbps []float64, delay []time.Duration, stripeMbps 
 	s.run(10*time.Second, false, 0) // fine ticks let the probe RTT estimate converge
 	return s
 }
+
+// lineSimServerSender, set before newLineSim, gives the exit its own Sender so it asks the client
+// for packets it is missing (the receiver-driven repair layer a real exit has). It has to exist before
+// the first path is accepted, so it cannot be switched on afterwards.
+var lineSimServerSender bool
 
 func (s *lineSim) reset() {
 	n := len(s.mbps)
@@ -190,8 +209,17 @@ func (s *lineSim) drain(upTo time.Time) {
 					}
 					continue
 				}
+				if s.seqOn && len(p) == 1000 {
+					if s.seqSeen == nil {
+						s.seqSeen = map[uint64]int{}
+					}
+					s.seqSeen[seqOf(p)]++
+				}
 				s.delivered += uint64(len(p))
 				s.perPath[it.d.Local] += uint64(len(p))
+			}
+			if s.srv != nil {
+				s.srv.Controls(res, it.at, func(w Datagram) error { s.push(false, w, it.at); return nil })
 			}
 			for _, r := range res.Send {
 				s.push(false, r, it.at)
@@ -224,11 +252,26 @@ func (s *lineSim) tick() {
 		s.push(true, d, s.now)
 	}
 	so, _ := s.sr.Tick(s.now)
+	if s.seqOn { // packets a reorder deadline releases come out of Tick, not out of a receive
+		for _, p := range so.Deliver {
+			if len(p) == 1000 {
+				if s.seqSeen == nil {
+					s.seqSeen = map[uint64]int{}
+				}
+				s.seqSeen[seqOf(p)]++
+			}
+		}
+	}
 	for _, d := range so.Send {
 		s.push(false, d, s.now)
 	}
 	if err := s.sender.Maintenance(s.now, func(dg Datagram) error { s.push(true, dg, s.now); return nil }); err != nil {
 		s.t.Fatal(err)
+	}
+	if s.srv != nil {
+		if err := s.srv.Maintenance(s.now, func(dg Datagram) error { s.push(false, dg, s.now); return nil }); err != nil {
+			s.t.Fatal(err)
+		}
 	}
 	s.drain(s.now)
 }
@@ -265,9 +308,15 @@ func (s *lineSim) run(d time.Duration, bulk bool, gameEvery time.Duration) {
 			next = s.gameNext
 		}
 		if bulk {
+			if s.seqOn {
+				payload = seqPacket(s.bulkSent, s.seqUDP) // fresh each time: a repair cache may keep the slice
+			}
 			ok, n, err := s.sender.Bulk(payload, "virtual", s.now, writer)
 			if err != nil {
 				s.t.Fatal(err)
+			}
+			if ok && s.seqOn {
+				s.bulkSent++
 			}
 			s.drain(s.now)
 			if ok {
@@ -305,6 +354,29 @@ func (s *lineSim) cPath(i int) *receivePath {
 	}
 	return nil
 }
+
+// seqPacket is a 1000-byte IPv4 TCP data packet carrying counter n at offset 100. It has to look
+// like TCP: the repair cache only keeps TCP (or everything in failover mode), so a payload of
+// zeros could never be repaired and would make a recovery test meaningless.
+func seqPacket(n uint64, udp bool) []byte {
+	p := make([]byte, 1000)
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:], 1000)
+	p[8], p[9] = 64, 6
+	copy(p[12:], []byte{10, 78, 0, 10, 93, 184, 216, 34})
+	binary.BigEndian.PutUint16(p[20:], 40000)
+	binary.BigEndian.PutUint16(p[22:], 443)
+	p[32] = 0x50
+	p[33] = 0x10
+	if udp {
+		p[9] = 17
+		binary.BigEndian.PutUint16(p[24:], 980) // UDP length
+	}
+	binary.BigEndian.PutUint64(p[100:], n)
+	return p
+}
+
+func seqOf(p []byte) uint64 { return binary.BigEndian.Uint64(p[100:]) }
 
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 

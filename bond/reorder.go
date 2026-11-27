@@ -29,10 +29,49 @@ type holeRange struct {
 }
 
 const (
-	maxHoles    = 64
+	maxHoles    = 256
 	maxHoleSpan = 4096
 	holeLife    = 2 * time.Second
+	// holeProbeBytes is how much of the packet after a hole is kept for a Missing predicate: the
+	// IP and TCP/UDP headers are enough to classify it, and a full copy per hole is wasted memory.
+	holeProbeBytes = 64
 )
+
+// addHole records a skipped run of numbers. Striping across lines of different delay skips a
+// number every few packets and the other line's copy fills it a moment later, so most holes are
+// short-lived. When the table is full, holes that have since filled are dropped first; only if
+// every slot still holds a missing number is the oldest evicted. Evicting a live hole would stop
+// the exit asking for a packet that really was lost.
+func (f *orderedFlow) addHole(h holeRange) {
+	if len(f.holes) >= maxHoles {
+		f.compactHoles()
+	}
+	if len(f.holes) >= maxHoles {
+		f.holes = f.holes[1:]
+	}
+	f.holes = append(f.holes, h)
+}
+
+// compactHoles drops holes whose numbers have all arrived and trims arrived numbers off the
+// ends of the others.
+func (f *orderedFlow) compactHoles() {
+	kept := f.holes[:0]
+	for _, h := range f.holes {
+		for h.from < h.to && f.seen.Check(h.from) != ReplayNew {
+			h.from++
+		}
+		for h.to > h.from && f.seen.Check(h.to-1) != ReplayNew {
+			h.to--
+		}
+		if h.from < h.to {
+			kept = append(kept, h)
+		}
+	}
+	for i := len(kept); i < len(f.holes); i++ {
+		f.holes[i] = holeRange{} // let the dropped probes go
+	}
+	f.holes = kept
+}
 
 type orderedFlow struct {
 	holes        []holeRange
@@ -264,10 +303,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 			r.flush(f, &out, true)
 		}
 		if number > f.expected && number-f.expected <= maxHoleSpan {
-			if len(f.holes) >= maxHoles {
-				f.holes = f.holes[1:]
-			}
-			f.holes = append(f.holes, holeRange{f.expected, number, now, append([]byte(nil), payload...)})
+			f.addHole(holeRange{f.expected, number, now, append([]byte(nil), payload[:min(len(payload), holeProbeBytes)]...)})
 		}
 		r.gap(f, number, payload)
 		r.advance(f, number)

@@ -17,10 +17,19 @@ const (
 // lossEstimate is the path's smoothed delivery loss, or 0 when it has not been
 // measured within lossStale seconds.
 func (s *Sender) lossEstimate(p *receivePath, ts float64) float64 {
-	if !p.budget.lossSeen || ts-p.budget.lossAt > lossStale {
+	if !p.budget.lossSeen || ts-p.budget.lossEWAtOrLoss() > lossStale {
 		return 0
 	}
 	return p.budget.lossEWMA
+}
+
+// lossEWAtOrLoss is when the smoothed loss was last updated, or the time of the last loss
+// measurement of any size if it never was.
+func (b *Budget) lossEWAtOrLoss() float64 {
+	if b.lossEWAt > 0 {
+		return b.lossEWAt
+	}
+	return b.lossAt
 }
 
 // protectionLevel decides how a packet is protected. With two or more ready paths every

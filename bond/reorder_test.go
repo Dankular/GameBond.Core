@@ -112,3 +112,38 @@ func BenchmarkOrderedReceive(b *testing.B) {
 		r.Push(1, uint64(i), payload, now)
 	}
 }
+
+// Striping across lines of different delay skips a number every few packets and fills it a moment
+// later. Those short-lived holes must not push a hole for a packet that really was lost out of the
+// table before the exit gets to ask for it.
+func TestRealHoleSurvivesAFloodOfShortLivedHoles(t *testing.T) {
+	r := reorderForTest(t, DefaultReorderConfig())
+	pkt := func(n uint64) []byte {
+		p := make([]byte, 100)
+		p[0], p[9] = 0x45, 6
+		p[20] = byte(n)
+		return p
+	}
+	now := time.Now()
+	r.Push(1, 0, pkt(0), now)
+	r.Push(1, 1, pkt(1), now)
+	r.Push(1, 3, pkt(3), now) // packet 2 never comes: the hole to keep
+	next := uint64(4)
+	for i := 0; i < 3*maxHoles; i++ {
+		at := now.Add(time.Duration(i) * 50 * time.Microsecond)
+		r.Push(1, next+1, pkt(next+1), at) // arrives ahead of next: a hole...
+		r.Push(1, next, pkt(next), at)     // ...which the other line fills straight away
+		next += 2
+	}
+	got := r.Missing(now.Add(500*time.Millisecond), 15*time.Millisecond, 8, nil)
+	found := false
+	for _, m := range got {
+		found = found || m.Number == 2
+	}
+	if !found {
+		t.Fatalf("the hole for the lost packet 2 was evicted by short-lived holes; Missing returned %v", got)
+	}
+	if f := r.flows[1]; len(f.holes) > maxHoles {
+		t.Fatalf("hole table grew past its cap: %d", len(f.holes))
+	}
+}

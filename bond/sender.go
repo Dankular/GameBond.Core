@@ -332,11 +332,34 @@ func (s *Sender) fitPaths(paths []*receivePath, size int) []*receivePath {
 	return fit
 }
 func (s *Sender) written(d Datagram, p *receivePath, now time.Time, writer DatagramWriter) bool {
+	return s.writeFrame(d, p, now, writer, 0)
+}
+
+// Priority frames: a small game copy may run a capped line's wire pacer this many bytes past its
+// burst credit. The cap is strict, and bulk fills a capped line right up to it, so without this
+// every game copy that arrives while bulk is flowing is refused at that line (a fifth or more of
+// them in the three-line simulation), which is the one packet first-packet-wins needs on every
+// line. The frame is still charged in full, so bulk waits for it, and the overshoot is a constant
+// few hundred bytes, never a rate. Frames above priorityBorrowMaxFrame get no borrow.
+const (
+	priorityBorrowBytes    = 1200
+	priorityBorrowMaxFrame = 512
+)
+
+// borrowSeconds is how much later than now a frame of size bytes may still be released.
+func (s *Sender) borrowSeconds(p *receivePath, size, borrow int) float64 {
+	if borrow <= 0 || size > priorityBorrowMaxFrame || p.pacer.rate <= 0 {
+		return 0
+	}
+	return float64(borrow) / p.pacer.rate
+}
+
+func (s *Sender) writeFrame(d Datagram, p *receivePath, now time.Time, writer DatagramWriter, borrow int) bool {
 	timestamp := s.r.seconds(now)
 	if p != nil && p.policy != nil && s.r.role == "client" && isPayloadKind(d.Frame) && (!p.policyConfirmed || p.policy.Blocked || p.policy.Role == Never) {
 		return false
 	}
-	if p != nil && p.policy != nil && p.pacer.ReadyAt(len(d.Frame)+28, timestamp) > timestamp+.000001 {
+	if p != nil && p.policy != nil && p.pacer.ReadyAt(len(d.Frame)+28, timestamp) > timestamp+.000001+s.borrowSeconds(p, len(d.Frame)+28, borrow) {
 		s.stats.WireLimited++
 		s.cancelProbe(d)
 		return false
@@ -489,7 +512,10 @@ func (s *Sender) Urgent(payload []byte, replicate bool, now time.Time, writer Da
 		return ca < cb
 	})
 	kind := Data
-	if replicate && s.lossTracking {
+	// A DataCopy tells the peer to expect a copy on every path it would use itself (its own role
+	// logic, which knows nothing of our groups). When groups leave a line out, that line would be
+	// scored as having lost copies it was never sent, so the frame goes as plain Data then.
+	if replicate && s.lossTracking && s.copiesMatchPeerExpectation(paths, now) {
 		kind = DataCopy
 	}
 	frame, err := s.r.codec.Encode(kind, payload)
@@ -498,7 +524,7 @@ func (s *Sender) Urgent(payload []byte, replicate bool, now time.Time, writer Da
 	}
 	sent := 0
 	for _, p := range paths {
-		if s.written(Datagram{Endpoint: p.endpoint, Frame: frame, Local: p.local, TrafficClass: outerTrafficClassForPath(payload, p)}, p, now, writer) {
+		if s.writeFrame(Datagram{Endpoint: p.endpoint, Frame: frame, Local: p.local, TrafficClass: outerTrafficClassForPath(payload, p)}, p, now, writer, priorityBorrowBytes) {
 			p.budget.UnpacedSent(len(frame), s.r.seconds(now), false)
 			sent++
 			s.stats.PriorityCopies++
@@ -519,6 +545,27 @@ func (s *Sender) Urgent(payload []byte, replicate bool, now time.Time, writer Da
 	}
 	return sent, nil
 }
+// copiesMatchPeerExpectation reports whether paths covers every line the peer's copy ledger will
+// expect a priority copy on. Without groups it always does.
+func (s *Sender) copiesMatchPeerExpectation(paths []*receivePath, now time.Time) bool {
+	if !s.groupsActive() {
+		return true
+	}
+	for _, want := range s.eligible(now, true) {
+		covered := false
+		for _, p := range paths {
+			if p == want {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Sender) flow(key string, now time.Time) (*sendFlow, error) {
 	for s.lru.Len() > 0 {
 		f := s.lru.Front().Value.(*sendFlow)

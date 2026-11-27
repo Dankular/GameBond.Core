@@ -80,6 +80,10 @@ type Budget struct {
 	lossSeen                                                                            bool
 	lossEWMA                                                                            float64
 	lossEWSet                                                                           bool
+	// lossEWAt is when lossEWMA last took in a measurement (0: never set, fall back to lossAt).
+	// lossAt moves on any epoch that retired bytes, but the smoothed value only moves on a
+	// bigger one, so a trickle of traffic must not keep an old high estimate looking fresh.
+	lossEWAt float64
 	epochSent, epochDelivered, epochBulkWire, epochUnpacedWire, epochRetired            float64
 	pressureAt                                                                          float64
 	hasPressure, pressureActive                                                         bool
@@ -612,11 +616,15 @@ func (b *Budget) measure(now float64) {
 		b.lossRatio = math.Max(0, (b.epochRetired-b.epochDelivered)/b.epochRetired)
 		b.lossAt, b.lossSeen = now, true
 		if b.epochRetired >= 4000 {
-			if b.lossEWSet {
+			if b.lossEWSet && now-b.lossEWAtOrLoss() <= lossStale {
 				b.lossEWMA = .6*b.lossEWMA + .4*b.lossRatio
 			} else {
+				// First measurement, or the last one is too old to say anything about this
+				// path now: start again from what was just measured instead of blending an
+				// old burst of loss into it.
 				b.lossEWMA, b.lossEWSet = b.lossRatio, true
 			}
+			b.lossEWAt = now
 		}
 	}
 	b.appLimited = utilization < .8 && pressure < .5

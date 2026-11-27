@@ -86,6 +86,7 @@ func (s *Sender) noteArrival(key MissingPacket, now time.Time) {
 const (
 	repairCacheMax = 131072 // ~170 MB at full-size packets; hardware is not the limit
 	repairBatch    = 16
+	repairScan     = 8 * repairBatch // numbers looked at per call to find repairBatch to ask for
 	// A hole is asked for up to repairAttempts times. Each ask goes out on every
 	// ready path, and the answering copy prefers a path other than the one that last
 	// carried the packet, so one lossy link cannot swallow both the request and the
@@ -181,13 +182,19 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		delay := time.Duration(math.Max(.012, (maximum-minimum)/2+jitter) * math.Max(1, s.askScale) * float64(time.Second))
 		// UDP holes are asked for too: a lost video or QUIC packet is worth a resend, and the
 		// peer answers late ones with an RepairNA, so asking costs one small frame.
-		missing := s.r.reorder.Missing(now, delay, repairBatch, nil)
+		// Scan past numbers asked for a moment ago: they are waiting for their answer, and
+		// stopping at them would leave every later number in a long burst to queue behind.
+		missing := s.r.reorder.Missing(now, delay, repairScan, nil)
 		if len(missing) > 0 {
 			s.nextRepairRequest = now.Add(5 * time.Millisecond)
 		}
 		// Space asks so a copy can arrive before the next one goes out.
 		gap := time.Duration(math.Min(.08, math.Max(.03, maximum*.75)) * float64(time.Second))
+		asks := 0
 		for _, key := range missing {
+			if asks >= repairBatch {
+				break
+			}
 			asked := s.asked[key]
 			if asked != nil && asked.attempts >= repairAttempts {
 				if !asked.exhausted {
@@ -213,6 +220,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 				}
 			}
 			if sent {
+				asks++
 				if asked == nil {
 					asked = &askedRepair{key: key}
 					asked.order = s.askedOrder.PushBack(asked)
