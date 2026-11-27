@@ -67,11 +67,15 @@ func (s *Sender) bulkProtect(f *sendFlow, number uint64, payload []byte, used *r
 		// One copy of each packet, so loss is covered by parity (12.5% at one row, more as loss
 		// heats up) sent on a different path from the data, plus the repair cache.
 		s.stats.HeavyStriped++
-		s.accumulateParity(f, number, payload, used, s.eligible(now, true), now, writer)
+		s.accumulateParity(f, number, payload, used, s.parityPaths(now), now, writer)
 		return
 	}
 	paths := s.copyPaths(now, true)
 	level := s.protectionLevel(paths, now)
+	if level == protectNone && len(paths) < 2 && !s.labMode && !s.aggregateReductionActive(now) {
+		// Only one line is in the bulk group: always-copy lines still get their backbone copy.
+		s.backboneCopies(f, number, payload, used, nil, now, writer)
+	}
 	// A copy that cannot be placed falls back to a parity group, so the packet is still
 	// recoverable from one loss.
 	tcpMode := len(paths) > 1 && !s.lossTiered
@@ -92,7 +96,7 @@ func (s *Sender) bulkProtect(f *sendFlow, number uint64, payload []byte, used *r
 // ungated skips the path's window and pacing gate: a redundancy copy must not have
 // to win a place in line against the traffic it protects. The copy is still
 // charged to the path's wire accounting by the caller.
-func (s *Sender) other(used *receivePath, paths []*receivePath, size int, now time.Time, ungated bool) *receivePath {
+func (s *Sender) otherAny(used *receivePath, paths []*receivePath, size int, now time.Time, ungated bool) *receivePath {
 	ts := s.r.seconds(now)
 	var best *receivePath
 	bestScore := math.Inf(1)
@@ -123,8 +127,21 @@ func (s *Sender) duplicate(f *sendFlow, number uint64, payload []byte, used *rec
 	target := s.other(used, paths, size, now, ungated)
 	if target == nil {
 		s.stats.BulkDupSkipped++
+		s.backboneCopies(f, number, payload, used, nil, now, writer)
 		return false
 	}
+	ok := s.copyTo(f, number, payload, target, now, writer)
+	if ok {
+		s.stats.BulkDuplicates++
+	} else {
+		s.stats.BulkDupSkipped++
+	}
+	s.backboneCopies(f, number, payload, used, target, now, writer)
+	return ok
+}
+
+// copyTo sends one extra full copy of a bulk packet to target.
+func (s *Sender) copyTo(f *sendFlow, number uint64, payload []byte, target *receivePath, now time.Time, writer DatagramWriter) bool {
 	body := make([]byte, 24+len(payload))
 	binary.BigEndian.PutUint64(body, f.id)
 	binary.BigEndian.PutUint64(body[8:], number)
@@ -134,26 +151,24 @@ func (s *Sender) duplicate(f *sendFlow, number uint64, payload []byte, used *rec
 	if err != nil {
 		return false
 	}
-	if s.written(Datagram{Endpoint: target.endpoint, Frame: frame, Local: target.local, TrafficClass: outerTrafficClassForPath(payload, target)}, target, now, writer) {
-		// Always tracked: the receiver acknowledges this frame's sequence, and an
-		// untracked sequence makes that path's feedback get rejected (everything
-		// then times out and the feedback-timeout ratio reads 100%).
-		sequence := binary.BigEndian.Uint64(frame[37:])
-		target.budget.SentCopy(sequence, len(frame), s.r.seconds(now))
-		key := MissingPacket{f.id, number}
-		target.budget.Tag(sequence, key)
-		if cached := s.repairs[key]; cached != nil {
-			cached.sent++
-			cached.carry(target)
-		} else if t := s.tombs[key]; t != nil {
-			t.sent++
-		}
-		s.stats.Copies++
-		s.stats.BulkDuplicates++
-		return true
+	if !s.written(Datagram{Endpoint: target.endpoint, Frame: frame, Local: target.local, TrafficClass: outerTrafficClassForPath(payload, target)}, target, now, writer) {
+		return false
 	}
-	s.stats.BulkDupSkipped++
-	return false
+	// Always tracked: the receiver acknowledges this frame's sequence, and an
+	// untracked sequence makes that path's feedback get rejected (everything
+	// then times out and the feedback-timeout ratio reads 100%).
+	sequence := binary.BigEndian.Uint64(frame[37:])
+	target.budget.SentCopy(sequence, len(frame), s.r.seconds(now))
+	key := MissingPacket{f.id, number}
+	target.budget.Tag(sequence, key)
+	if cached := s.repairs[key]; cached != nil {
+		cached.sent++
+		cached.carry(target)
+	} else if t := s.tombs[key]; t != nil {
+		t.sent++
+	}
+	s.stats.Copies++
+	return true
 }
 
 // parityFlushAfter is how long a partly filled parity group may wait for its next
@@ -166,7 +181,7 @@ func (s *Sender) flushParity(now time.Time, writer DatagramWriter) {
 	if len(s.parityOpen) == 0 {
 		return
 	}
-	paths := s.eligible(now, true)
+	paths := s.parityPaths(now)
 	for f := range s.parityOpen {
 		if now.Sub(f.last) < parityFlushAfter {
 			continue

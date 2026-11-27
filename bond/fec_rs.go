@@ -161,7 +161,7 @@ func (s *Sender) sendDeferred(now time.Time, writer DatagramWriter) {
 			kept = append(kept, d)
 			continue
 		}
-		paths := s.eligible(now, true)
+		paths := s.parityPaths(now)
 		if len(paths) == 0 {
 			continue
 		}

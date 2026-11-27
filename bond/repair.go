@@ -156,7 +156,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 			return err
 		}
 	}
-	paths := s.eligible(now, true)
+	paths := s.parityPaths(now)
 	if len(paths) == 0 {
 		return nil
 	}

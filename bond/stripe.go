@@ -50,36 +50,184 @@ func (s *Sender) StripedFlows() int {
 	return n
 }
 
-// Striping gives up first-arrival redundancy, so it is only allowed while every path is
-// calm, and it ends at once, for every flow, the moment any path shows a spike. The hold
-// keeps a flapping link from toggling the mode.
+// Striping gives up first-arrival redundancy, so a path only joins the stripe set while it
+// is calm, and it leaves at once when it shows a spike. Each path has its own hold, so one
+// flapping line cannot toggle the others; striping is on while at least two paths are in
+// the set. A rough path keeps getting duplicated priority traffic and repair copies, it
+// just carries no striped bulk. With fewer than two calm paths bulk duplicates as before.
 const (
 	stripeHold       = 10 * time.Second
 	stripeCalmLoss   = .003
 	stripeCalmJitter = .020
 	stripeRecheck    = 2 * time.Millisecond
+	// A path that joins (or rejoins) the stripe set while another path is established
+	// ramps its share from stripeRampFloor to full over stripeRamp.
+	stripeRamp      = 5 * time.Second
+	stripeRampFloor = .1
 )
 
-func (s *Sender) stripeCalm(now time.Time) bool {
-	if now.Before(s.calmUntil) {
-		return false
+// stripeState is the per-path calm hold and ramp bookkeeping.
+type stripeState struct {
+	since, lastSeen, calmUntil time.Time
+	next                       float64 // seconds: earliest the path may carry more striped bytes while ramping
+}
+
+func (s *Sender) stripeStateFor(p *receivePath, now time.Time) *stripeState {
+	if s.grp.stripe == nil {
+		s.grp.stripe = make(map[*receivePath]*stripeState)
 	}
-	if now.Sub(s.calmChecked) < stripeRecheck && !s.calmChecked.IsZero() {
-		return s.calm
+	st := s.grp.stripe[p]
+	if st == nil || now.Sub(st.lastSeen) > 2*time.Second {
+		// A path unseen for a while (or new) starts afresh; keep a running hold.
+		hold := time.Time{}
+		if st != nil {
+			hold = st.calmUntil
+		}
+		st = &stripeState{calmUntil: hold}
+		s.grp.stripe[p] = st
 	}
-	s.calmChecked = now
-	paths := s.eligible(now, true)
-	calm := len(paths) >= 2
+	return st
+}
+
+// pathRough is the original all-paths calm test, evaluated for one path.
+func (s *Sender) pathRough(p *receivePath, now time.Time, ts float64) bool {
+	return s.atRisk(p, now) || s.pathSuspect(p, now) || s.hinted(p.local, now) || p.steerOn ||
+		s.lossEstimate(p, ts) >= stripeCalmLoss || p.jitter > stripeCalmJitter || p.bfdDown() ||
+		(p.budget.hasMin && p.budget.rawSRTT-p.budget.minRTT > math.Max(.060, 3*p.budget.minRTT))
+}
+
+// stripeSet is the calm paths bulk may use (cached for stripeRecheck). Only the lines
+// bulk is allowed on are judged, so a line outside the bulk group cannot veto striping.
+func (s *Sender) stripeSet(now time.Time) []*receivePath {
+	if !s.grp.setAt.IsZero() && now.Sub(s.grp.setAt) < stripeRecheck {
+		return s.grp.set
+	}
+	s.grp.setAt = now
 	ts := s.r.seconds(now)
-	for _, p := range paths {
-		if s.atRisk(p, now) || s.pathSuspect(p, now) || s.hinted(p.local, now) || p.steerOn ||
-			s.lossEstimate(p, ts) >= stripeCalmLoss || p.jitter > stripeCalmJitter || p.bfdDown() ||
-			(p.budget.hasMin && p.budget.rawSRTT-p.budget.minRTT > math.Max(.060, 3*p.budget.minRTT)) {
-			calm = false
-			s.calmUntil = now.Add(stripeHold)
-			break
+	var set []*receivePath
+	for _, p := range s.eligibleFor(ClassBulk, now, true) {
+		st := s.stripeStateFor(p, now)
+		st.lastSeen = now
+		if s.pathRough(p, now, ts) {
+			st.calmUntil = now.Add(stripeHold)
+			st.since = time.Time{}
+		}
+		if now.Before(st.calmUntil) {
+			continue
+		}
+		if st.since.IsZero() {
+			st.since = now
+		}
+		set = append(set, p)
+	}
+	if len(s.grp.stripe) > len(s.r.paths) {
+		for p, st := range s.grp.stripe {
+			if now.Sub(st.lastSeen) > 2*time.Second {
+				delete(s.grp.stripe, p)
+			}
 		}
 	}
-	s.calm = calm
-	return calm
+	s.grp.set = set
+	s.stats.StripePaths = uint64(len(set))
+	return set
+}
+
+func (s *Sender) stripeCalm(now time.Time) bool { return len(s.stripeSet(now)) >= 2 }
+
+func inSet(set []*receivePath, p *receivePath) bool {
+	for _, q := range set {
+		if q == p {
+			return true
+		}
+	}
+	return false
+}
+
+// stripeWeight is 1 except for a path that recently joined the set while another path in
+// the set is already established: it ramps from stripeRampFloor to 1 over stripeRamp.
+func (s *Sender) stripeWeight(p *receivePath, now time.Time) float64 {
+	st := s.grp.stripe[p]
+	if st == nil || st.since.IsZero() {
+		return 1
+	}
+	age := now.Sub(st.since)
+	if age >= stripeRamp {
+		return 1
+	}
+	for _, q := range s.grp.set {
+		if q == p {
+			continue
+		}
+		if o := s.grp.stripe[q]; o != nil && !o.since.IsZero() && now.Sub(o.since) >= stripeRamp {
+			return stripeRampFloor + (1-stripeRampFloor)*age.Seconds()/stripeRamp.Seconds()
+		}
+	}
+	return 1
+}
+
+// stripeCapacity is the path's measured rate (bytes/s), capped by its policy rate when set.
+func (s *Sender) stripeCapacity(p *receivePath) float64 {
+	rate := p.budget.rate
+	if p.policy != nil {
+		mbps := p.policy.DownloadMbps
+		if s.r.role == "client" {
+			mbps = p.policy.UploadMbps
+		}
+		if mbps > 0 {
+			rate = math.Min(rate, mbps*125000)
+		}
+	}
+	return rate
+}
+
+// bulkRate is the rate the fair split charges a sent packet against: the budget rate for a
+// duplicated flow, the policy-capped, ramp-weighted capacity for a striped one. A ramping
+// path is also paced to its weighted share.
+func (s *Sender) bulkRate(f *sendFlow, p *receivePath, now time.Time, ts float64, wire int) float64 {
+	if !f.stripeOn {
+		return p.budget.rate
+	}
+	w := s.stripeWeight(p, now)
+	rate := math.Max(1, s.stripeCapacity(p)*w)
+	if w < 1 {
+		if st := s.grp.stripe[p]; st != nil {
+			st.next = math.Max(st.next, ts) + float64(wire)/rate
+		}
+	}
+	return rate
+}
+
+// stripeAvailable restricts a striped packet to stripe-set paths that are not holding back
+// for their ramp. It returns the usable paths; (nil, wait) when the set is busy; or the
+// unchanged list with the flow switched to duplication when no set path is in play.
+func (s *Sender) stripeAvailable(f *sendFlow, available, paths []*receivePath, ready map[*receivePath]float64, now time.Time, ts float64) ([]*receivePath, time.Duration) {
+	set := s.grp.set
+	var out []*receivePath
+	for _, p := range available {
+		if !inSet(set, p) {
+			continue
+		}
+		if st := s.grp.stripe[p]; st != nil && st.next > ts+.000001 && s.stripeWeight(p, now) < 1 {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) > 0 {
+		return out, 0
+	}
+	earliest := math.Inf(1)
+	for _, p := range paths {
+		if inSet(set, p) {
+			at := ready[p]
+			if st := s.grp.stripe[p]; st != nil {
+				at = math.Max(at, st.next)
+			}
+			earliest = math.Min(earliest, at)
+		}
+	}
+	if math.IsInf(earliest, 1) {
+		f.stripeOn = false
+		return available, 0
+	}
+	return nil, time.Duration(math.Max(.0005, earliest-ts) * float64(time.Second))
 }

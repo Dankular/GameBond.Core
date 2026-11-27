@@ -52,7 +52,7 @@ type SenderStats struct {
 	// Datagrams refused because they exceed the session's datagram limit. Nothing else says so: the caller
 	// gets ErrFrame, so these counters are the only trace of a limit that is smaller than the traffic.
 	RefusedOversize, RefusedOversizeLargest, DatagramLimit                                                                                                                                                                                                                                                                                                                                                                                                             uint64
-	PayloadPackets, PayloadBytes, Copies, StripedPackets, PriorityCopies, TCPControlPackets, WireLimited, SocketErrors, RepairCopies, RepairRequests, RepairUnavailableSent, RepairExhausted, RepairNANotCached, RepairNAAged, RepairNAAttempts, RepairThrottled, MTUNoFit, FailoverSuspected, FailoverRecovered, FailoverReplayed, FailoverReplayDropped, LossSteered, BulkDuplicates, BulkDupSkipped, ParitySent, FlowsPinned, FastReroutes, PinSpills, HeavyStriped uint64
+	PayloadPackets, PayloadBytes, Copies, StripedPackets, PriorityCopies, TCPControlPackets, WireLimited, SocketErrors, RepairCopies, RepairRequests, RepairUnavailableSent, RepairExhausted, RepairNANotCached, RepairNAAged, RepairNAAttempts, RepairThrottled, MTUNoFit, FailoverSuspected, FailoverRecovered, FailoverReplayed, FailoverReplayDropped, LossSteered, BulkDuplicates, BulkDupSkipped, ParitySent, FlowsPinned, FastReroutes, PinSpills, HeavyStriped, BackboneCopies, StripePaths uint64
 	// Selective-acknowledgement loss handling: frames seen lost on a path, answered by an
 	// immediate resend, held back because a sibling copy may still arrive, or not
 	// recoverable (no cached payload: UDP, or too old).
@@ -113,6 +113,7 @@ type Sender struct {
 	calmUntil         time.Time
 	calmChecked       time.Time
 	calm              bool
+	grp               groupConfig // named line groups, backbone copies, per-path stripe state (groups.go, stripe.go)
 	lossTiered        bool // tests only: loss-driven parity/duplication instead of always duplicating
 	labMode           bool // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
@@ -261,6 +262,11 @@ func (s *Sender) eligible(now time.Time, boost bool) []*receivePath {
 // load on a jittery link starves its frames) leaves the one remaining line as the only
 // copy, so any loss there is permanent. A path silent for 3 s is still left out.
 func (s *Sender) copyPaths(now time.Time, boost bool) []*receivePath {
+	if mask := s.classMask(ClassBulk); mask != 0 {
+		if paths := s.groupPaths(mask, now, false); len(paths) > 0 {
+			return paths
+		}
+	}
 	if paths := s.eligibleWith(now, boost, false); len(paths) > 0 {
 		return paths
 	}
@@ -462,7 +468,7 @@ func (s *Sender) Urgent(payload []byte, replicate bool, now time.Time, writer Da
 			replicate = false
 		}
 	}
-	paths := s.fitPaths(s.eligible(now, true), len(payload)+Overhead)
+	paths := s.fitPaths(s.eligibleFor(ClassGameplay, now, true), len(payload)+Overhead)
 	if len(paths) == 0 {
 		return 0, ErrPathMTU
 	}
@@ -559,7 +565,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		n, err := s.Urgent(payload, false, now, writer)
 		return n > 0, now.Add(time.Millisecond), err
 	}
-	paths := s.eligible(now, true)
+	paths := s.eligibleFor(ClassBulk, now, true)
 	if len(paths) == 0 {
 		return false, now.Add(5 * time.Millisecond), nil
 	}
@@ -703,6 +709,13 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		return false, now, err
 	}
 	s.noteFlowRate(f, len(payload), now)
+	if f.stripeOn {
+		// Striped: only the calm stripe set carries it, weighted by capacity and ramp.
+		var wait time.Duration
+		if available, wait = s.stripeAvailable(f, available, paths, ready, now, timestamp); available == nil {
+			return false, now.Add(wait), nil
+		}
+	}
 	if s.pinning && !f.stripeOn {
 		chosen, at := s.pinChoose(f, paths, available, ready, timestamp)
 		if chosen == nil {
@@ -738,7 +751,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 			sequence := binary.BigEndian.Uint64(frame[37:])
 			p.budget.Sent(sequence, len(frame), timestamp)
 			p.budget.Tag(sequence, MissingPacket{f.id, f.number})
-			p.bulkFinish = math.Max(p.bulkFinish, s.bulkClock) + float64(len(frame)+28)/p.budget.rate
+			p.bulkFinish = math.Max(p.bulkFinish, s.bulkClock) + float64(len(frame)+28)/s.bulkRate(f, p, now, timestamp, len(frame)+28)
 			if !s.labMode {
 				s.cacheRepair(MissingPacket{f.id, f.number}, payload, now, p)
 			}
