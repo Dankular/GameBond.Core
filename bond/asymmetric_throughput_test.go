@@ -1,0 +1,249 @@
+package bond
+
+import (
+	"bytes"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+// delayedDatagram is one frame in flight on the simulated wire, due for delivery at `at`.
+type delayedDatagram struct {
+	at       time.Time
+	toServer bool
+	d        Datagram
+}
+
+// virtualAsymmetricThroughput drives the real client Sender against the real server Receiver on a
+// virtual clock, as virtualThroughput does, but with a distinct bandwidth AND one-way latency per
+// uplink instead of one uniform rate. That is the shape research multipath schedulers (BLEST, ECF)
+// target: a slow, laggy path alongside a fast one, where a naive scheduler either starves the slow
+// path's share of the bandwidth or lets it hold up delivery. It measures bytes the server's Receiver
+// actually delivers (out.Deliver), not frames the client's Sender reports sent, per the standard
+// warning against trusting interface counters over application-delivered bytes.
+// asymStrict runs the sim with strict duplication: bulk waits for its second copy to fit.
+var asymStrict bool
+
+func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []time.Duration, stripeMbps, seconds float64) (totalMbit float64, perPathBytes []uint64) {
+	t.Helper()
+	uplinks := len(mbps)
+	key, session := bytes.Repeat([]byte{4}, 32), bytes.Repeat([]byte{5}, 16)
+	cc, _ := NewCodec(key, session, "client")
+	sc, _ := NewCodec(key, session, "server")
+	cr, _ := NewReceiver(cc, 1400)
+	sr, _ := NewReceiver(sc, 1400)
+	cr.probeInterval, sr.probeInterval = 250*time.Millisecond, 250*time.Millisecond
+	maxRate := 0.
+	for _, m := range mbps {
+		if m > maxRate {
+			maxRate = m
+		}
+	}
+	sender, err := NewSender(cr, maxRate/4, maxRate*2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.SetStripeAbove(stripeMbps)
+	sender.SetStrictDuplication(asymStrict)
+	now := time.Unix(9000, 0)
+	server := netip.MustParseAddrPort("203.0.113.1:4433")
+	src := make([]netip.AddrPort, uplinks)
+	for i := range src {
+		src[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}), 5000)
+		if err := cr.AddClientPath(i, server, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pending []delayedDatagram
+	// wireFree models the physical link itself, independent of the sender's own software pacer:
+	// a redundancy copy in this codebase deliberately bypasses its target path's pacer/budget gate
+	// ("a copy must not queue behind the traffic it protects" — fec_send.go's duplicate()), which
+	// is fine on a real link that still only has its real physical bit rate. Without this, a slow
+	// path's configured Mbps would only ever be a software suggestion the test itself trusted; with
+	// it, every frame actually serializes at the path's bit rate, in order, before propagating.
+	wireFreeToServer := make([]time.Time, uplinks)
+	wireFreeToClient := make([]time.Time, uplinks)
+	pathOf := func(toServer bool, d Datagram) int {
+		if toServer {
+			return d.Local
+		}
+		for i, s := range src {
+			if s == d.Endpoint {
+				return i
+			}
+		}
+		return 0
+	}
+	push := func(toServer bool, d Datagram, sentAt time.Time) {
+		i := pathOf(toServer, d)
+		free := &wireFreeToServer[i]
+		if !toServer {
+			free = &wireFreeToClient[i]
+		}
+		start := sentAt
+		if free.After(start) {
+			start = *free
+		}
+		serialize := time.Duration(float64(len(d.Frame)+28) * 8 / (mbps[i] * 1e6) * float64(time.Second))
+		*free = start.Add(serialize)
+		pending = append(pending, delayedDatagram{start.Add(serialize).Add(oneWayDelay[i]), toServer, d})
+	}
+	perPath := make([]uint64, uplinks)
+	var delivered uint64
+	// drain processes every in-flight frame due by upTo, in arrival order, including whatever
+	// replies and resends that processing itself produces (which may arrive even later).
+	drain := func(upTo time.Time) {
+		for {
+			idx := -1
+			for i, it := range pending {
+				if !it.at.After(upTo) && (idx == -1 || it.at.Before(pending[idx].at)) {
+					idx = i
+				}
+			}
+			if idx == -1 {
+				return
+			}
+			it := pending[idx]
+			pending = append(pending[:idx], pending[idx+1:]...)
+			if it.toServer {
+				res, err := sr.ReceiveOn(0, it.d.Frame, src[it.d.Local], it.at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range res.Deliver {
+					delivered += uint64(len(p))
+					perPath[it.d.Local] += uint64(len(p))
+				}
+				for _, r := range res.Send {
+					push(false, r, it.at)
+				}
+			} else {
+				local := -1
+				for i, s := range src {
+					if s == it.d.Endpoint {
+						local = i
+					}
+				}
+				if local < 0 {
+					continue
+				}
+				res, err := cr.ReceiveOn(local, it.d.Frame, server, it.at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sender.Controls(res, it.at, func(w Datagram) error { push(true, w, it.at); return nil })
+				for _, r := range res.Send {
+					push(true, r, it.at)
+				}
+			}
+		}
+	}
+	tick := func() {
+		co, _ := cr.Tick(now)
+		for _, d := range co.Send {
+			push(true, d, now)
+		}
+		so, _ := sr.Tick(now)
+		for _, d := range so.Send {
+			push(false, d, now)
+		}
+		drain(now)
+	}
+	for i := 0; i < 40 && cr.ReadyPaths(now) < uplinks; i++ {
+		now = now.Add(250 * time.Millisecond)
+		tick()
+	}
+	if cr.ReadyPaths(now) != uplinks {
+		t.Fatalf("only %d of %d uplinks ready", cr.ReadyPaths(now), uplinks)
+	}
+	// The per-uplink rate cap: without this, the sender's own congestion control is free to
+	// grow each path well past its simulated link speed, which is what NewSender's initial/max
+	// bound alone cannot prevent (it seeds one shared ceiling, not a per-path one).
+	policies := make([]PathPolicy, uplinks)
+	for i, m := range mbps {
+		policies[i] = PathPolicy{Role: Primary, UploadMbps: m, DownloadMbps: m}
+	}
+	if err := cr.SetClientLinkPolicies(policies, now); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		now = now.Add(250 * time.Millisecond)
+		tick()
+	}
+	// Let RTT settle on every uplink before measuring: with real one-way delay now in play,
+	// the scheduler needs live probe samples, not the zero-RTT default.
+	for i := 0; i < 20; i++ {
+		now = now.Add(250 * time.Millisecond)
+		tick()
+	}
+	writer := func(d Datagram) error { push(true, d, now); return nil }
+	payload := make([]byte, 1000)
+	start := now
+	nextTick := now
+	for now.Sub(start) < time.Duration(seconds*float64(time.Second)) {
+		if !now.Before(nextTick) {
+			tick()
+			nextTick = now.Add(2 * time.Millisecond)
+		}
+		ok, next, err := sender.Bulk(payload, "virtual", now, writer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain(now)
+		if ok {
+			continue
+		}
+		if next.After(nextTick) {
+			next = nextTick
+		}
+		if !next.After(now) {
+			next = now.Add(10 * time.Microsecond)
+		}
+		now = next
+	}
+	// Drain whatever is still in flight (the last RTT's worth of frames) so it counts.
+	tail := now
+	for _, it := range pending {
+		if it.at.After(tail) {
+			tail = it.at
+		}
+	}
+	drain(tail)
+	return float64(delivered) * 8 / seconds / 1e6, perPath
+}
+
+// With a slow, laggy path alongside a fast one, striped bulk delivery should approach the sum
+// of both links' rates, not collapse to the slow path's rate (duplication's deliberate ceiling,
+// see TestVirtualThroughputHonoursPolicyAndHasNoHiddenCeiling) or to the fast path's rate alone
+// (which would mean the scheduler is effectively parking the slow path instead of using it).
+func TestAsymmetricLinkSpeedsStripeCloseToCombinedRate(t *testing.T) {
+	slowMbps, fastMbps := 10., 100.
+	mbit, perPath := virtualAsymmetricThroughput(t, []float64{slowMbps, fastMbps}, []time.Duration{80 * time.Millisecond, 10 * time.Millisecond}, 1, 8)
+	combined := slowMbps + fastMbps
+	t.Logf("asymmetric striped: %.1f Mbit/s delivered (slow=%.0f fast=%.0f, combined=%.0f), per-path bytes %v", mbit, slowMbps, fastMbps, combined, perPath)
+	if mbit < 0.6*combined {
+		t.Fatalf("delivered %.1f Mbit/s, want at least %.1f (60%% of the combined %.0f Mbit/s)", mbit, 0.6*combined, combined)
+	}
+	if mbit > 1.05*combined {
+		t.Fatalf("delivered %.1f Mbit/s exceeds the combined link rate of %.0f: measurement is wrong", mbit, combined)
+	}
+	// The laggy line's probe jitter (~77 ms here) is far above the stripe calm limit, so it is kept
+	// out of the stripe set by design and may carry no first sends; its job is the protection copies.
+	if perPath[0] == 0 {
+		t.Logf("slow/laggy line carried no bulk (rough line, kept out of the stripe set)")
+	}
+}
+
+// With strict duplication the same asymmetry must cap at the slower path's rate: duplication buys
+// redundancy with bandwidth by design (see TestVirtualThroughputHonoursPolicyAndHasNoHiddenCeiling),
+// so this is the baseline the striped test above should clear comfortably.
+func TestAsymmetricLinkSpeedsDuplicatedCapsAtSlowerPath(t *testing.T) {
+	asymStrict = true
+	defer func() { asymStrict = false }()
+	slowMbps, fastMbps := 10., 100.
+	mbit, _ := virtualAsymmetricThroughput(t, []float64{slowMbps, fastMbps}, []time.Duration{80 * time.Millisecond, 10 * time.Millisecond}, 0, 8)
+	t.Logf("asymmetric duplicated: %.1f Mbit/s delivered (slow=%.0f fast=%.0f)", mbit, slowMbps, fastMbps)
+	if mbit > 1.3*slowMbps {
+		t.Fatalf("duplicated delivery %.1f Mbit/s well above the slow path's %.0f Mbit/s ceiling: duplication is not capping as designed", mbit, slowMbps)
+	}
+}

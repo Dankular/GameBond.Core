@@ -28,7 +28,12 @@ func stripedRecoverySim(t *testing.T, udp bool, deleteIf func(n int) bool, serve
 	}
 	s.seqOn, s.seqUDP = true, udp
 	s.run(3*time.Second, true, 0)
-	s.tickFor(5 * time.Second) // bulk stopped: repair and parity have time to finish
+	// bulk stopped: repair and parity have time to finish. The product calls Maintenance every few
+	// milliseconds, not every 250 ms, and the repair batch is per call.
+	for end := s.now.Add(5 * time.Second); s.now.Before(end); {
+		s.now = s.now.Add(5 * time.Millisecond)
+		s.tick()
+	}
 	s.flush()
 	for n := uint64(0); n < s.bulkSent; n++ {
 		switch c := s.seqSeen[n]; {

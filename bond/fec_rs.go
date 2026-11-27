@@ -118,6 +118,15 @@ func (s *Sender) parityRows(now time.Time) int {
 	if heat >= 12 {
 		rows++
 	}
+	// Bursts: one parity row repairs one loss per group, so a burst of b consecutive frames
+	// across the group needs about b rows; more than a few rows costs more than it recovers
+	// (the repair cache takes over there).
+	if b := s.burst.length(now); b >= 2 {
+		rows += 1
+		if b >= 4 {
+			rows++
+		}
+	}
 	if rows > hi {
 		rows = hi
 	}

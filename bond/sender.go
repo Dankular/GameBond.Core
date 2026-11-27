@@ -90,6 +90,8 @@ type Sender struct {
 	parityMax         int
 	heat              float64 // decaying count of recently lost frames
 	heatAt            time.Time
+	strictDuplication bool
+	burst             burstModel // how losses cluster (burstmodel.go)
 	deferred          []deferredFrame // staggered parity rows waiting for their time
 	lru               list.List
 	bulkClock         float64
@@ -662,6 +664,13 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 	if len(paths) == 0 {
 		return false, now.Add(time.Second), nil
 	}
+	// Protection needs wire room on a capped line: a parity row or a copy that the strict pacer
+	// refuses is a packet left unprotected exactly when the line is full. Bulk therefore leaves one
+	// parity row's worth (1/fecK) of each frame free, so the protection that follows always fits.
+	reserve := 0
+	if len(paths) > 1 && !s.labMode && !s.lossTiered && !s.aggregateReductionActive(now) {
+		reserve = (size + 28) / fecK
+	}
 	ready := make(map[*receivePath]float64, len(paths))
 	transit := make(map[*receivePath]float64, len(paths))
 	primaryReady := false
@@ -671,7 +680,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		if err != nil {
 			return false, now, err
 		}
-		ready[p] = math.Max(at, p.pacer.ReadyAt(size+28, timestamp))
+		ready[p] = math.Max(at, p.pacer.ReadyAt(size+28+reserve, timestamp))
 		if p.policy != nil && p.policy.Role == Primary {
 			if ready[p] <= timestamp+.000001 {
 				primaryReady = true
@@ -780,6 +789,12 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		}
 		available = reordered
 	}
+	if !f.stripeOn {
+		var wait time.Duration
+		if available, wait = s.copyGate(available, size, now, timestamp); available == nil {
+			return false, now.Add(wait), nil
+		}
+	}
 	s.availScratch = available
 	for _, p := range available {
 		if cap(s.bodyScratch) < 24+len(payload) {
@@ -828,6 +843,52 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		}
 	}
 	return false, now.Add(time.Millisecond), nil
+}
+
+// SetStrictDuplication makes duplicated bulk wait for its second copy to fit instead of falling
+// back to parity: delivery then caps at the slower line, with every packet fully duplicated.
+func (s *Sender) SetStrictDuplication(on bool) { s.strictDuplication = on }
+
+// copyGate keeps duplicated bulk from outrunning its own protection. In duplicate mode every packet
+// is meant to go out twice, but the second copy is refused when the other line's wire pacer is
+// out of credit, and a packet sent once is exactly what duplication is there to prevent. So a
+// first send waits until some other line can take its copy: delivery is then capped by the slower
+// line, the documented price of duplication (a deliberate ceiling, see the asymmetric test), and
+// every packet is protected. With no other usable line there is nothing to wait for.
+func (s *Sender) copyGate(available []*receivePath, size int, now time.Time, timestamp float64) ([]*receivePath, time.Duration) {
+	if !s.strictDuplication || s.labMode || s.lossTiered {
+		return available, 0
+	}
+	paths := s.copyPaths(now, true)
+	if len(paths) < 2 || s.protectionLevel(paths, now) != protectDuplicate {
+		return available, 0
+	}
+	paths = s.fitPaths(paths, size)
+	if len(paths) < 2 {
+		return available, 0
+	}
+	earliest := math.Inf(1)
+	kept := available[:0:0]
+	for _, p := range available {
+		best := math.Inf(1)
+		for _, q := range paths {
+			if q != p {
+				best = math.Min(best, q.pacer.ReadyAt(size+28, timestamp))
+			}
+		}
+		if best <= timestamp+.000001 {
+			kept = append(kept, p)
+		}
+		earliest = math.Min(earliest, best)
+	}
+	if len(kept) > 0 {
+		return kept, 0
+	}
+	wait := time.Duration(math.Max(0, earliest-timestamp) * float64(time.Second))
+	if wait < 50*time.Microsecond {
+		wait = 50 * time.Microsecond
+	}
+	return nil, wait
 }
 
 type PathSnapshot struct {

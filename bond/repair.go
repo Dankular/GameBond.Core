@@ -104,8 +104,29 @@ func repairable(packet []byte) bool {
 	p, err := ParseIPv4(packet)
 	return err == nil && p.Protocol == 6 && !p.Fragmented
 }
+// cacheForBursts admits non-TCP payloads to the repair cache while losses come in bursts that
+// parity cannot cover. Small UDP (game, voice) is never kept: a late repair is no use to it and
+// the cache is for traffic that waits for the data. Cost is bounded by repairCacheMax.
+// repairBatchAt is how many asks and resends one Maintenance call may handle. A long burst leaves
+// hundreds of numbers to recover inside the hole's life, so the batch grows with the burst length
+// (up to 4x); repairRate still bounds the wire cost.
+func (s *Sender) repairBatchAt(now time.Time) int {
+	b := s.burst.length(now)
+	switch {
+	case b >= 16:
+		return 4 * repairBatch
+	case b >= 6:
+		return 2 * repairBatch
+	}
+	return repairBatch
+}
+
+func (s *Sender) cacheForBursts(payload []byte, now time.Time) bool {
+	return s.burst.length(now) >= 2 && !smallUDP(payload)
+}
+
 func (s *Sender) cacheRepair(key MissingPacket, payload []byte, now time.Time, origin *receivePath) {
-	if len(payload) > 2048 || !(s.failover || repairable(payload)) {
+	if len(payload) > 2048 || !(s.failover || repairable(payload) || s.cacheForBursts(payload, now)) {
 		s.noteNotCached(key, now)
 		return
 	}
@@ -184,7 +205,8 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		// peer answers late ones with an RepairNA, so asking costs one small frame.
 		// Scan past numbers asked for a moment ago: they are waiting for their answer, and
 		// stopping at them would leave every later number in a long burst to queue behind.
-		missing := s.r.reorder.Missing(now, delay, repairScan, nil)
+		batch := s.repairBatchAt(now)
+		missing := s.r.reorder.Missing(now, delay, 8*batch, nil)
 		if len(missing) > 0 {
 			s.nextRepairRequest = now.Add(5 * time.Millisecond)
 		}
@@ -192,7 +214,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		gap := time.Duration(math.Min(.08, math.Max(.03, maximum*.75)) * float64(time.Second))
 		asks := 0
 		for _, key := range missing {
-			if asks >= repairBatch {
+			if asks >= batch {
 				break
 			}
 			asked := s.asked[key]
@@ -236,7 +258,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		}
 	}
 	timestamp := s.r.seconds(now)
-	for i := 0; i < repairBatch && s.requestOrder.Len() > 0; i++ {
+	for i := 0; i < s.repairBatchAt(now) && s.requestOrder.Len() > 0; i++ {
 		e := s.requestOrder.Front()
 		key := e.Value.(MissingPacket)
 		cached := s.repairs[key]
@@ -296,6 +318,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 			return err
 		}
 		if !s.written(Datagram{Endpoint: target.endpoint, Frame: frame, Local: target.local, TrafficClass: outerTrafficClassForPath(cached.payload, target)}, target, now, writer) {
+			refund() // the repair never left: keep its token, it is retried next call
 			break
 		}
 		sequence := binary.BigEndian.Uint64(frame[37:])

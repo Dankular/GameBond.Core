@@ -109,7 +109,7 @@ func (s *Sender) stripeSet(now time.Time) []*receivePath {
 		st := s.stripeStateFor(p, now)
 		st.lastSeen = now
 		if s.pathRough(p, now, ts) {
-			st.calmUntil = now.Add(stripeHold)
+			st.calmUntil = now.Add(s.stripeHoldAt(now))
 			st.since = time.Time{}
 		}
 		if now.Before(st.calmUntil) {
@@ -130,6 +130,20 @@ func (s *Sender) stripeSet(now time.Time) []*receivePath {
 	s.grp.set = set
 	s.stats.StripePaths = uint64(len(set))
 	return set
+}
+
+// stripeHoldAt is how long a line that just looked rough stays out of the stripe set. Isolated
+// short bursts clear fast (the parity and repair layers already adapted); a long burst, or one
+// that keeps coming, keeps the full hold so a flapping line cannot rejoin between bursts.
+func (s *Sender) stripeHoldAt(now time.Time) time.Duration {
+	if !burstAdaptive {
+		return stripeHold
+	}
+	b := s.burst.length(now)
+	if b >= 4 || (b > 0 && s.burst.gapEW > 0 && s.burst.gapEW < 2) {
+		return stripeHold
+	}
+	return stripeHold / 2
 }
 
 func (s *Sender) stripeCalm(now time.Time) bool { return len(s.stripeSet(now)) >= 2 }

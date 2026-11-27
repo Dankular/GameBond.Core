@@ -236,6 +236,7 @@ func (r *Receiver) acknowledge(p *receivePath, payload []byte, out *ReceiveResul
 func (s *Sender) sackLoss(key MissingPacket, now time.Time) {
 	s.stats.SackLost++
 	s.addLossHeat(now)
+	s.burst.note(key, now)
 	cached := s.repairs[key]
 	if cached == nil {
 		// No payload to resend. The tombstone still knows how many copies went out,
