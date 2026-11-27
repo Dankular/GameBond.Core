@@ -2183,8 +2183,10 @@ func encodeVLANForPort(frame []byte, info FrameInfo, vlan vlanID, policy L2VLANP
 		if vlan.outer == policy.NativeVLAN && policy.NativeVLAN != 0 {
 			return stripVLANTags(frame), true
 		}
-		if info.VLANDepth > 0 && info.VLAN != 0 {
-			if info.VLAN == vlan.outer {
+		if info.VLANDepth > 0 && len(frame) >= 18 && isVLANTag(binary.BigEndian.Uint16(frame[12:14])) {
+			// Compare the VID the frame really carries, not info.VLAN: Forward overwrites that with the
+			// ingress PVID, so a priority-tagged (VID 0) frame would otherwise leave with VID 0.
+			if binary.BigEndian.Uint16(frame[14:16])&0x0fff == vlan.outer {
 				return frame, true
 			}
 			return rewriteOuterVLANTag(frame, vlan.outer), true
