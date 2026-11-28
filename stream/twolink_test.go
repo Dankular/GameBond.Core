@@ -83,8 +83,13 @@ func (b *bonded) deliver(q []byte, a net.Addr) {
 	b.PacketConn.WriteTo(q, a)
 }
 
+// fresh returns a copy of the link parameters with its own (unlocked) queue state.
+func (m *model) fresh() *model {
+	return &model{rate: m.rate, base: m.base, jitter: m.jitter, maxQ: m.maxQ, loss: m.loss, spike: m.spike}
+}
+
 // twoLinkDownload runs a single stream download over two modelled links and returns Mbit/s.
-func twoLinkDownload(t *testing.T, seconds int, a, b model, cfg Config) float64 {
+func twoLinkDownload(t *testing.T, seconds int, a, b *model, cfg Config) float64 {
 	t.Helper()
 	size := 400 << 20
 	data := make([]byte, 1<<20)
@@ -100,8 +105,8 @@ func twoLinkDownload(t *testing.T, seconds int, a, b model, cfg Config) float64 
 	sc, _ := net.ListenPacket("udp4", "127.0.0.1:0")
 	cc, _ := net.ListenPacket("udp4", "127.0.0.1:0")
 	mk := func(c net.PacketConn, seed int64) PacketConn {
-		la, lb := a, b
-		return &bonded{PacketConn: c, links: []*model{&la, &lb}, r: rand.New(rand.NewSource(seed)), seen: map[string]struct{}{}}
+		la, lb := a.fresh(), b.fresh()
+		return &bonded{PacketConn: c, links: []*model{la, lb}, r: rand.New(rand.NewSource(seed)), seen: map[string]struct{}{}}
 	}
 	hint := func() time.Duration { return 20 * time.Millisecond }
 	scfg, ccfg := cfg, cfg
@@ -143,7 +148,7 @@ func TestTwoLinkSingleStream(t *testing.T) {
 	// Starlink-like: 30 Mbit/s, 20 ms one way, deep buffer. Hotspot-like: 25 Mbit/s, 27 ms, shallow buffer.
 	starlink := model{rate: 30e6 / 8, base: 20 * time.Millisecond, jitter: 8 * time.Millisecond, maxQ: 250 * time.Millisecond}
 	hotspot := model{rate: 25e6 / 8, base: 27 * time.Millisecond, jitter: 4 * time.Millisecond, maxQ: 60 * time.Millisecond}
-	t.Logf("single stream, full duplication: %.1f Mbit/s (links 30 and 25)", twoLinkDownload(t, 12, starlink, hotspot, Config{}))
+	t.Logf("single stream, full duplication: %.1f Mbit/s (links 30 and 25)", twoLinkDownload(t, 12, &starlink, &hotspot, Config{}))
 }
 
 // Starlink-like conditions: a handover every ~15 s adds a delay burst, jitter is heavy, 1% loss.
@@ -157,17 +162,17 @@ func TestTwoLinkSingleStreamRough(t *testing.T) {
 			return 0
 		}}
 	hotspot := model{rate: 25e6 / 8, base: 27 * time.Millisecond, jitter: 8 * time.Millisecond, maxQ: 60 * time.Millisecond, loss: .005}
-	t.Logf("rough: single stream, full duplication: %.1f Mbit/s", twoLinkDownload(t, 12, starlink, hotspot, Config{}))
+	t.Logf("rough: single stream, full duplication: %.1f Mbit/s", twoLinkDownload(t, 12, &starlink, &hotspot, Config{}))
 }
 
 func TestTwoLinkFast(t *testing.T) {
 	a := model{rate: 200e6 / 8, base: 25 * time.Millisecond, jitter: 4 * time.Millisecond, maxQ: 250 * time.Millisecond}
 	b := model{rate: 200e6 / 8, base: 25 * time.Millisecond, jitter: 4 * time.Millisecond, maxQ: 250 * time.Millisecond}
-	t.Logf("fast links 200/200: %.1f Mbit/s", twoLinkDownload(t, 12, a, b, Config{}))
+	t.Logf("fast links 200/200: %.1f Mbit/s", twoLinkDownload(t, 12, &a, &b, Config{}))
 }
 
 func TestTwoLinkFastNoJitter(t *testing.T) {
 	a := model{rate: 200e6 / 8, base: 25 * time.Millisecond, maxQ: 250 * time.Millisecond}
 	b := model{rate: 200e6 / 8, base: 25 * time.Millisecond, maxQ: 250 * time.Millisecond}
-	t.Logf("no jitter 200/200: %.1f Mbit/s", twoLinkDownload(t, 12, a, b, Config{}))
+	t.Logf("no jitter 200/200: %.1f Mbit/s", twoLinkDownload(t, 12, &a, &b, Config{}))
 }
