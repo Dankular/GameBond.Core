@@ -13,6 +13,8 @@ type SessionOptions struct {
 	GatewayProvisioning *GatewayProvisioning
 	// State, when set, is polled for a word announced to clients ("updating").
 	State    func() string
+	// Load, when set, is polled for the host load report sent to clients every few seconds (see load.go).
+	Load     func() []byte
 	MTU      int
 	ClientIP netip.Addr
 	// DeviceIPs are extra tunnel addresses (consoles behind a client LAN adapter)
@@ -89,6 +91,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	}
 	r.SetVersion(options.Version)
 	r.SetStateFunc(options.State)
+	r.SetLoadFunc(options.Load)
 	if err := r.SetGatewayProvisioning(options.GatewayProvisioning); err != nil {
 		return nil, err
 	}

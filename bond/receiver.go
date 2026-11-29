@@ -142,6 +142,10 @@ type Receiver struct {
 	peerState            string        // the server's announced state ("updating"), client side
 	stateFn              func() string // server side: current state to announce
 	lastState            string
+	loadFn               func() []byte // server side: the host load report to announce
+	lastLoad             time.Time
+	peerLoad             []byte // the server's last load report, client side
+	peerLoadAt           time.Time
 	codec                *Codec
 	handshake            *ServerHandshake
 	provisioning         *GatewayProvisioning
@@ -591,6 +595,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		valid = validSupervision(payload)
 	case VersionReq, VersionInfo:
 		valid = len(payload) <= 64
+	case ExitLoad:
+		valid = r.role == "client" && len(payload) > 0 && len(payload) <= MaxExitLoadReport
 	case GatewayProvisioningUpdate:
 		valid = r.role == "client" && len(payload) <= gatewayProvisioningMaxExtension
 	case Parity:
@@ -709,6 +715,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		if p.ecnPeer {
 			r.stats.ECNCapabilityReceived++
 		}
+	case ExitLoad:
+		r.peerLoad, r.peerLoadAt = append(r.peerLoad[:0], payload...), now
 	case GatewayProvisioningUpdate:
 		provisioning, decodeErr := decodeGatewayProvisioning(payload)
 		if decodeErr != nil {
@@ -880,6 +888,9 @@ func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 		return out, err
 	}
 	if err := r.announceState(now, &out); err != nil {
+		return out, err
+	}
+	if err := r.announceLoad(now, &out); err != nil {
 		return out, err
 	}
 	for _, p := range r.paths {

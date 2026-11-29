@@ -43,6 +43,7 @@ const (
 	VersionInfo               byte = 22 // server -> client: payload is the server build id
 	Supervision               byte = 23 // either way: this side's view of its own paths (IEC 62439-3 supervision)
 	GatewayProvisioningUpdate byte = 24 // server -> client: versioned topology assignment
+	ExitLoad                  byte = 25 // server -> client: the exit host's load report (opaque JSON, see load.go)
 )
 
 var (
@@ -110,7 +111,7 @@ func (c *Codec) derive(prefix [16]byte, role string) (cipher.AEAD, error) {
 }
 
 func (c *Codec) Encode(kind byte, payload []byte) ([]byte, error) {
-	if kind < Data || kind > GatewayProvisioningUpdate || len(payload)+Overhead > 65507 {
+	if kind < Data || kind > ExitLoad || len(payload)+Overhead > 65507 {
 		return nil, ErrFrame
 	}
 	var sequence uint64
@@ -139,7 +140,7 @@ func (c *Codec) Encode(kind byte, payload []byte) ([]byte, error) {
 func (c *Codec) Decode(frame []byte) (Packet, error) {
 	var result Packet
 	if len(frame) < Overhead || len(frame) > 65507 || string(frame[:4]) != "GB03" ||
-		subtle.ConstantTimeCompare(frame[4:20], c.Session[:]) != 1 || frame[36] < Data || frame[36] > GatewayProvisioningUpdate {
+		subtle.ConstantTimeCompare(frame[4:20], c.Session[:]) != 1 || frame[36] < Data || frame[36] > ExitLoad {
 		return result, ErrFrame
 	}
 	copy(result.Header.Session[:], frame[4:20])
