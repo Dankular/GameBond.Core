@@ -881,6 +881,29 @@ func (r *Receiver) sendFeedback(p *receivePath, now time.Time, out *ReceiveResul
 	return nil
 }
 
+// pathSilenceLimit is how long a ready path may be silent before the client throws its session away and
+// re-handshakes it; healthyPeerSilenceLimit applies while another ready path is still being heard. A bonded
+// client loses nothing by waiting (BFD already steers traffic off the silent path, and probes keep flowing so a
+// recovering line comes straight back), whereas a restart takes the path out of service for the whole
+// handshake, many seconds on a congested exit.
+const (
+	pathSilenceLimit            = 3 * time.Second
+	healthyPeerSilenceLimit     = 12 * time.Second
+	healthyPeerHeardWithinLimit = time.Second
+)
+
+func (r *Receiver) silenceLimit(p *receivePath, now time.Time) time.Duration {
+	if r.role != "client" {
+		return pathSilenceLimit
+	}
+	for _, q := range r.paths {
+		if q != p && q.ready && !q.parked && now.Sub(q.last) < healthyPeerHeardWithinLimit {
+			return healthyPeerSilenceLimit
+		}
+	}
+	return pathSilenceLimit
+}
+
 func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 	r.tuneReorder(now)
 	out := ReceiveResult{Deliver: r.reorder.Poll(now)}
@@ -910,7 +933,7 @@ func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 	}
 	if r.probeInterval > 0 {
 		for _, p := range r.paths {
-			if p.parked || !p.ready || now.Sub(p.last) >= 3*time.Second || (p.policy != nil && (p.policy.Blocked || p.policy.Role == Never)) {
+			if p.parked || !p.ready || now.Sub(p.last) >= r.silenceLimit(p, now) || (p.policy != nil && (p.policy.Blocked || p.policy.Role == Never)) {
 				continue
 			}
 			r.bfdEvaluate(p, now) // every tick, so detection is not quantised to the BFD interval
@@ -931,7 +954,7 @@ func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 			if p.parked {
 				continue
 			}
-			if r.role == "client" && (!p.ready || now.Sub(p.last) >= 3*time.Second) {
+			if r.role == "client" && (!p.ready || now.Sub(p.last) >= r.silenceLimit(p, now)) {
 				if err := r.clientPoll(p, now, &out); err != nil {
 					return out, err
 				}

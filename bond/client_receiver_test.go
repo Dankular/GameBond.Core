@@ -198,13 +198,37 @@ func TestClientReceiverHandshakesEveryUplinkAgainstServer(t *testing.T) {
 	}
 }
 
+func TestClientReceiverKeepsASilentUplinkWhileAnotherIsHealthy(t *testing.T) {
+	p := newClientServerPair(t)
+	for i := 0; i < 8 && p.readyClientPaths() < 2; i++ {
+		p.step()
+	}
+	p.drop[1] = true
+	for i := 0; i < 20; i++ { // 5 s silent: past the lone-path limit, inside the healthy-peer limit
+		p.step()
+	}
+	if !p.client.paths[PathKey{1, p.srv}].ready {
+		t.Fatal("a silent uplink was reset although another uplink is healthy")
+	}
+	if !p.client.paths[PathKey{0, p.srv}].ready {
+		t.Fatal("healthy uplink lost readiness")
+	}
+	p.drop[1] = false
+	for i := 0; i < 8; i++ {
+		p.step()
+	}
+	if p.readyClientPaths() != 2 {
+		t.Fatal("uplink did not resume after a short blackhole")
+	}
+}
+
 func TestClientReceiverRecoversAnUplinkAfterBlackhole(t *testing.T) {
 	p := newClientServerPair(t)
 	for i := 0; i < 8 && p.readyClientPaths() < 2; i++ {
 		p.step()
 	}
 	p.drop[1] = true
-	for i := 0; i < 20; i++ { // silent for > 3 s: uplink 1 must drop out and re-handshake
+	for i := 0; i < 70; i++ { // silent for > healthyPeerSilenceLimit: uplink 1 must drop out and re-handshake
 		p.step()
 	}
 	if p.client.paths[PathKey{1, p.srv}].ready {
