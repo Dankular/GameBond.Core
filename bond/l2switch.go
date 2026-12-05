@@ -1832,7 +1832,7 @@ func (s *L2Switch) Forward(in PortID, frame []byte, now time.Time) L2Verdict {
 		// Link-local multicast, including mDNS (224.0.0.251 / ff02::fb),
 		// must be bridged to all eligible ports. Host membership reports and
 		// querier timers must not make these link-scoped control frames disappear.
-		if info.MulticastIPLen != 0 && !isLinkLocalMulticast(info.MulticastIP, info.MulticastIPLen) {
+		if info.MulticastIPLen != 0 && !isLinkLocalMulticast(info.MulticastIP, info.MulticastIPLen) && !isDiscoveryMulticast(info.MulticastIP, info.MulticastIPLen) {
 			key := mcastKey{vlan: forwardVLAN, family: info.MulticastIPLen, group: info.MulticastIP}
 			members := s.groups[key]
 			if !s.querierActive(forwardVLAN, now) {
@@ -1958,6 +1958,29 @@ func isLinkLocalMulticast(group [16]byte, family uint8) bool {
 	default:
 		return false
 	}
+}
+
+// isDiscoveryMulticast reports well-known device-discovery groups that are not link-local by address but behave
+// like it: devices listen on them without necessarily sending IGMP/MLD reports, so snooping would hide them.
+// SSDP/UPnP and Govee LAN control (239.255.255.250), SLP (239.255.255.253) and SSDP over IPv6 site scope (ff05::c).
+func isDiscoveryMulticast(group [16]byte, family uint8) bool {
+	switch family {
+	case 4:
+		return group[0] == 239 && group[1] == 255 && group[2] == 255 && (group[3] == 250 || group[3] == 253)
+	case 16:
+		return group[0] == 0xff && group[1] == 0x05 && group[15] == 0x0c && allZero(group[2:15])
+	default:
+		return false
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *L2Switch) multicastRouterPorts(in PortID, ingress *l2Port, now time.Time) []PortID {

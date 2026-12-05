@@ -1748,3 +1748,25 @@ func TestOversizeRefusalIsCounted(t *testing.T) {
 }
 
 func WrapFrameSize(n int) int { return n + 1 }
+
+func TestDiscoveryMulticastFloodsDespiteMembership(t *testing.T) {
+	// Govee LAN control and SSDP scan 239.255.255.250. Lights listen on it without necessarily reporting
+	// membership, so with an active querier one host's report must not narrow delivery to that host alone.
+	ssdp := [4]byte{239, 255, 255, 250}
+	other := [4]byte{239, 9, 8, 7}
+	s := NewL2Switch(L2SwitchConfig{Ports: []L2PortConfig{{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4, MulticastRouter: true}}})
+	now := time.Unix(2000, 0)
+	s.Forward(4, igmpQueryFrame(mac(4)), now) // a querier is present, so snooping state is trusted
+	s.Forward(2, igmpReportFrame(mac(2), other, 0x16), now)
+	v := s.Forward(1, ipv4MulticastFrame(mac(1), other), now.Add(time.Second))
+	if !hasPort(v.Out, 2) || hasPort(v.Out, 3) {
+		t.Fatalf("control: ordinary group should be snooped to its member only: %+v", v)
+	}
+	s.Forward(2, igmpReportFrame(mac(2), ssdp, 0x16), now)
+	v = s.Forward(1, ipv4MulticastFrame(mac(1), ssdp), now.Add(time.Second))
+	for _, port := range []PortID{2, 3, 4} {
+		if !hasPort(v.Out, port) {
+			t.Fatalf("discovery multicast did not flood to port %d: %+v", port, v)
+		}
+	}
+}
