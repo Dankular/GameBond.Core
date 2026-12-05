@@ -14,6 +14,7 @@ type JoinChange struct {
 	Name           string
 	Host           Host
 	ConfigPath     string           // server config holding "exit_backbone"
+	AlsoConfigs    []string         // other files that carry exit_backbone and are copied over ConfigPath (role-*.json)
 	Container      string           // restarted to pick the change up
 	FirewallScript string           // backbone firewall script whose "for peer in ..." list gets the new IP ("" = none)
 	FirewallUnit   string           // systemd unit re-run after the script changes
@@ -223,6 +224,25 @@ func applyOne(ctx context.Context, c JoinChange, opt JoinOptions, stamp string) 
 			return err
 		}
 		if err = write(c.ConfigPath, newCfg); err != nil {
+			return err
+		}
+	}
+	for _, extra := range c.AlsoConfigs {
+		raw, e := read(extra)
+		if e != nil {
+			return e
+		}
+		patched, changed, e := PatchJoinConfig(raw, c.AddPeers)
+		if e != nil {
+			return fmt.Errorf("%s: %w", extra, e)
+		}
+		if !changed {
+			continue
+		}
+		if err = track(extra); err != nil {
+			return err
+		}
+		if err = write(extra, patched); err != nil {
 			return err
 		}
 	}
