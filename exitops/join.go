@@ -155,6 +155,7 @@ func ApplyJoin(ctx context.Context, changes []JoinChange, opt JoinOptions) error
 }
 
 func applyOne(ctx context.Context, c JoinChange, opt JoinOptions, stamp string) (err error) {
+	c.Host = loggedHost{c.Host, opt.Logf, c.Name}
 	read := func(p string) ([]byte, error) { return c.Host.Run(ctx, "cat "+shq(p), nil, 30*time.Second) }
 	write := func(p string, data []byte) error {
 		_, e := c.Host.Run(ctx, "cat > "+shq(p+".gbnew")+" && chmod --reference="+shq(p)+" "+shq(p+".gbnew")+" && mv "+shq(p+".gbnew")+" "+shq(p), data, 30*time.Second)
@@ -271,4 +272,19 @@ func WaitBGP(ctx context.Context, h Host, container, neighbor string, timeout ti
 		}
 		sleep(5 * time.Second)
 	}
+}
+
+// loggedHost logs each command a join step runs, so a failure names the command.
+type loggedHost struct {
+	Host
+	logf func(string, ...any)
+	name string
+}
+
+func (l loggedHost) Run(ctx context.Context, command string, stdin []byte, timeout time.Duration) ([]byte, error) {
+	out, err := l.Host.Run(ctx, command, stdin, timeout)
+	if err != nil {
+		l.logf("%s: command failed: %s: %v", l.name, command, err)
+	}
+	return out, err
 }
