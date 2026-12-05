@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"net/netip"
 	"time"
@@ -49,11 +50,14 @@ type ReceiveResult struct {
 }
 type ReceiverStats struct {
 	Authenticated, AuthenticationErrors, Malformed, Duplicates, FloorDrops, HandshakeRejected uint64
-	PayloadPackets, PayloadBytes, WireRX, WireTX, SendErrors                                  uint64
-	ReplayTooOld, ReplayTooFar                                                                uint64
-	IgnoredWhileRestarting                                                                    uint64
-	OuterECNCE, InnerECNPropagated, InnerECNDropped                                           uint64
-	ECNCapabilitySent, ECNCapabilityReceived                                                  uint64
+	// Malformed split by cause, and the last offending frame, so a rising Malformed count can be traced.
+	MalformedInnerPacket, MalformedBadEndpoint, MalformedDecode, MalformedUnknownPath, MalformedControl, MalformedFEC uint64
+	MalformedLast                                                                                                     string
+	PayloadPackets, PayloadBytes, WireRX, WireTX, SendErrors                                                          uint64
+	ReplayTooOld, ReplayTooFar                                                                                        uint64
+	IgnoredWhileRestarting                                                                                            uint64
+	OuterECNCE, InnerECNPropagated, InnerECNDropped                                                                   uint64
+	ECNCapabilitySent, ECNCapabilityReceived                                                                          uint64
 	// Datagrams larger than the session limit, kept apart from Malformed so a limit smaller than the peer's
 	// frames is not mistaken for corruption.
 	Oversize, OversizeLargest    uint64
@@ -392,6 +396,8 @@ func (r *Receiver) propagateOuterECN(p *receivePath, inner []byte, outerECN *byt
 	propagated, err := PropagateTunnelECN(inner, *outerECN)
 	if err != nil {
 		r.stats.Malformed++
+		r.stats.MalformedInnerPacket++
+		r.noteMalformed("inner-packet", inner, netip.AddrPort{})
 		return false
 	}
 	propagatedECN, _ := packetECN(propagated)
@@ -405,6 +411,15 @@ func (r *Receiver) propagateOuterECN(p *receivePath, inner []byte, outerECN *byt
 func packetECN(packet []byte) (byte, bool) {
 	trafficClass, ok := innerTrafficClass(packet)
 	return trafficClass & 3, ok
+}
+
+// noteMalformed keeps a one-line description of the most recent malformed frame for the status document.
+func (r *Receiver) noteMalformed(why string, b []byte, from netip.AddrPort) {
+	head := b
+	if len(head) > 24 {
+		head = head[:24]
+	}
+	r.stats.MalformedLast = fmt.Sprintf("%s len=%d from=%s head=%x", why, len(b), from, head)
 }
 
 func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, now time.Time, viaUDP bool, outerECN *byte) (ReceiveResult, error) {
@@ -421,6 +436,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	}
 	if !endpoint.IsValid() {
 		r.stats.Malformed++
+		r.stats.MalformedBadEndpoint++
 		return out, nil
 	}
 	packet, err := r.codec.Decode(frame)
@@ -429,6 +445,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			r.stats.AuthenticationErrors++
 		} else {
 			r.stats.Malformed++
+			r.stats.MalformedDecode++
+			r.noteMalformed("decode: "+err.Error(), frame, endpoint)
 		}
 		return out, nil
 	}
@@ -436,6 +454,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	payload := packet.Payload
 	if r.role == "client" && r.paths[key] == nil {
 		r.stats.Malformed++ // configured peer only, as in the Python client
+		r.stats.MalformedUnknownPath++
+		r.noteMalformed(fmt.Sprintf("unknown-path local=%d", local), frame, endpoint)
 		return out, nil
 	}
 	r.stats.Authenticated++
@@ -608,6 +628,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	}
 	if !valid {
 		r.stats.Malformed++
+		r.stats.MalformedControl++
+		r.noteMalformed(fmt.Sprintf("bad-payload kind=%d", h.Kind), frame, endpoint)
 		return out, nil
 	}
 	if migrated != nil {

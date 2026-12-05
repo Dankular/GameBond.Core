@@ -97,11 +97,13 @@ func (r *Receiver) fecData(flow, number uint64, payload []byte, now time.Time) [
 func (r *Receiver) fecParity(body []byte, now time.Time) fecHit {
 	if len(body) < parityHeader+2 {
 		r.stats.Malformed++
+		r.stats.MalformedFEC++
 		return fecHit{}
 	}
 	flow, base, mask := binary.BigEndian.Uint64(body), binary.BigEndian.Uint64(body[8:]), body[16]
 	if base%fecK != 0 || mask == 0 {
 		r.stats.Malformed++
+		r.stats.MalformedFEC++
 		return fecHit{}
 	}
 	if r.fec == nil {
@@ -150,6 +152,7 @@ func (r *Receiver) fecTry(g *fecGroup) fecHit {
 	n := int(binary.BigEndian.Uint16(block))
 	if n == 0 || 2+n > len(block) {
 		r.stats.Malformed++
+		r.stats.MalformedFEC++
 		r.fecDrop(g)
 		return fecHit{}
 	}

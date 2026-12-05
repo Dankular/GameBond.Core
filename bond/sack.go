@@ -28,6 +28,10 @@ const (
 	sackMissSpan    = 1 << 16 // a longer jump is a restart, not a loss to name
 	sackMissReports = 40      // reports a range rides on before it is dropped
 	sackMissSize    = 12      // wire bytes per range: start (8) and count (4)
+	// A report decodes up to sackMissDecodeMax ranges although it is built with at most sackMissMax: a peer that
+	// built one more (splitting a range when a late packet arrived inside it used to do that) must still be
+	// understood, since dropping the whole report left the sender with no acknowledgements at all.
+	sackMissDecodeMax = 64
 )
 
 type missRange struct {
@@ -87,6 +91,9 @@ func (w *sackWindow) unmiss(seq uint64) {
 			w.missed = append(w.missed, missRange{start: seq + 1, n: uint32(after), born: m.born})
 		}
 		w.missed = append(w.missed, rest...)
+		if len(w.missed) > sackMissMax {
+			w.missed = w.missed[len(w.missed)-sackMissMax:] // splitting added a range: drop the oldest
+		}
 		return
 	}
 }
@@ -136,6 +143,9 @@ func encodeMissed(payload []byte, ranges []missRange) []byte {
 	if len(ranges) == 0 {
 		return payload
 	}
+	if len(ranges) > sackMissMax {
+		ranges = ranges[len(ranges)-sackMissMax:]
+	}
 	payload = append(payload, byte(len(ranges)))
 	for _, m := range ranges {
 		payload = binary.BigEndian.AppendUint64(payload, m.start)
@@ -150,7 +160,7 @@ func decodeMissed(tail []byte) ([]missRange, bool) {
 		return nil, true
 	}
 	n := int(tail[0])
-	if n < 1 || n > sackMissMax || len(tail) != 1+n*sackMissSize {
+	if n < 1 || n > sackMissDecodeMax || len(tail) != 1+n*sackMissSize {
 		return nil, false
 	}
 	out := make([]missRange, n)

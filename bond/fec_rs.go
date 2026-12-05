@@ -234,11 +234,13 @@ type rsRows struct {
 func (r *Receiver) fecParityRS(body []byte, now time.Time) []fecHit {
 	if len(body) < rsHeader+2 {
 		r.stats.Malformed++
+		r.stats.MalformedFEC++
 		return nil
 	}
 	flow, base, mask, row := binary.BigEndian.Uint64(body), binary.BigEndian.Uint64(body[8:]), body[16], int(body[17])
 	if base%fecK != 0 || mask == 0 || row >= fecMaxRows {
 		r.stats.Malformed++
+		r.stats.MalformedFEC++
 		return nil
 	}
 	if r.fec == nil {
@@ -280,6 +282,7 @@ func (r *Receiver) fecTryRS(g *fecGroup) []fecHit {
 	for _, i := range rowIdx {
 		if len(g.rs.rows[i]) != length {
 			r.stats.Malformed++
+			r.stats.MalformedFEC++
 			return nil
 		}
 	}
@@ -353,6 +356,7 @@ func (r *Receiver) fecTryRS(g *fecGroup) []fecHit {
 		size := int(binary.BigEndian.Uint16(block))
 		if size == 0 || 2+size > len(block) {
 			r.stats.Malformed++
+			r.stats.MalformedFEC++
 			continue
 		}
 		g.have |= 1 << m

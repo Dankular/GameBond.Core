@@ -57,7 +57,7 @@ func (s *Sender) StripedFlows() int {
 // just carries no striped bulk. With fewer than two calm paths bulk duplicates as before.
 const (
 	stripeHold       = 10 * time.Second
-	stripeCalmLoss   = .003
+	stripeCalmLoss   = .015
 	stripeCalmJitter = .020
 	stripeRecheck    = 2 * time.Millisecond
 	// A path that joins (or rejoins) the stripe set while another path is established
@@ -70,6 +70,12 @@ const (
 type stripeState struct {
 	since, lastSeen, calmUntil time.Time
 	next                       float64 // seconds: earliest the path may carry more striped bytes while ramping
+	// roughSince is when the current rough episode began (zero when calm); episodes are the starts of recent
+	// ones, so a line that keeps flapping is held for the full time while a single short outage is not.
+	roughSince time.Time
+	lastDown   time.Time // last time the line's liveness check reported it down
+	episodes   []time.Time
+	ramp       time.Duration // how long the rejoin ramp lasts for this episode
 }
 
 func (s *Sender) stripeStateFor(p *receivePath, now time.Time) *stripeState {
@@ -90,7 +96,24 @@ func (s *Sender) stripeStateFor(p *receivePath, now time.Time) *stripeState {
 }
 
 // pathRough is the original all-paths calm test, evaluated for one path.
+// outageLossGrace is how long after a line's liveness check last said "down" its loss figures are not held against it:
+// they measure the outage itself, which the down state already accounted for, not the line's steady-state loss.
+// Delay, jitter and liveness still count, and repair copies keep riding the line throughout.
+const outageLossGrace = 5 * time.Second
+
+func (s *Sender) pathRoughAfterOutage(p *receivePath, now time.Time, ts float64) bool {
+	return s.atRisk(p, now) || s.pathSuspect(p, now) || s.hinted(p.local, now) || p.jitter > stripeCalmJitter || p.bfdDown() ||
+		(p.budget.hasMin && p.budget.rawSRTT-p.budget.minRTT > math.Max(.060, 3*p.budget.minRTT))
+}
+
 func (s *Sender) pathRough(p *receivePath, now time.Time, ts float64) bool {
+	if st := s.grp.stripe[p]; st != nil {
+		if p.bfdDown() {
+			st.lastDown = now
+		} else if !st.lastDown.IsZero() && now.Sub(st.lastDown) < outageLossGrace {
+			return s.pathRoughAfterOutage(p, now, ts)
+		}
+	}
 	return s.atRisk(p, now) || s.pathSuspect(p, now) || s.hinted(p.local, now) || p.steerOn ||
 		s.lossEstimate(p, ts) >= stripeCalmLoss || p.jitter > stripeCalmJitter || p.bfdDown() ||
 		(p.budget.hasMin && p.budget.rawSRTT-p.budget.minRTT > math.Max(.060, 3*p.budget.minRTT))
@@ -109,8 +132,10 @@ func (s *Sender) stripeSet(now time.Time) []*receivePath {
 		st := s.stripeStateFor(p, now)
 		st.lastSeen = now
 		if s.pathRough(p, now, ts) {
-			st.calmUntil = now.Add(s.stripeHoldAt(now))
+			st.calmUntil = now.Add(s.stripeHoldFor(st, now))
 			st.since = time.Time{}
+		} else if st.roughSince.IsZero() == false && now.After(st.calmUntil) {
+			st.roughSince = time.Time{}
 		}
 		if now.Before(st.calmUntil) {
 			continue
@@ -146,6 +171,42 @@ func (s *Sender) stripeHoldAt(now time.Time) time.Duration {
 	return stripeHold / 2
 }
 
+// Rejoin timing scales with the outage. A line that was rough for a second or two is back in the set about as
+// long after it recovers (never less than stripeMinHold); a long outage is held up to the full stripeHoldAt, and a
+// line that has had stripeFlapEpisodes episodes within stripeFlapWindow is always held the full time. The rejoin
+// ramp scales the same way. Duplicated priority traffic and repair copies still ride the line throughout: only
+// bulk striping waits, and first-packet-wins and recovery are untouched.
+const (
+	stripeMinHold      = 1500 * time.Millisecond
+	stripeFlapEpisodes = 3
+	stripeFlapWindow   = 60 * time.Second
+	stripeMinRamp      = time.Second
+)
+
+func (s *Sender) stripeHoldFor(st *stripeState, now time.Time) time.Duration {
+	full := s.stripeHoldAt(now)
+	if st.roughSince.IsZero() {
+		st.roughSince = now
+		kept := st.episodes[:0]
+		for _, e := range st.episodes {
+			if now.Sub(e) < stripeFlapWindow {
+				kept = append(kept, e)
+			}
+		}
+		st.episodes = append(kept, now)
+	}
+	span := now.Sub(st.roughSince)
+	hold := min(max(span, stripeMinHold), full)
+	if len(st.episodes) >= stripeFlapEpisodes {
+		hold = full
+	}
+	st.ramp = min(max(2*span, stripeMinRamp), stripeRamp)
+	if len(st.episodes) >= stripeFlapEpisodes {
+		st.ramp = stripeRamp
+	}
+	return hold
+}
+
 func (s *Sender) stripeCalm(now time.Time) bool { return len(s.stripeSet(now)) >= 2 }
 
 func inSet(set []*receivePath, p *receivePath) bool {
@@ -164,16 +225,20 @@ func (s *Sender) stripeWeight(p *receivePath, now time.Time) float64 {
 	if st == nil || st.since.IsZero() {
 		return 1
 	}
+	ramp := st.ramp
+	if ramp <= 0 {
+		ramp = stripeRamp
+	}
 	age := now.Sub(st.since)
-	if age >= stripeRamp {
+	if age >= ramp {
 		return 1
 	}
 	for _, q := range s.grp.set {
 		if q == p {
 			continue
 		}
-		if o := s.grp.stripe[q]; o != nil && !o.since.IsZero() && now.Sub(o.since) >= stripeRamp {
-			return stripeRampFloor + (1-stripeRampFloor)*age.Seconds()/stripeRamp.Seconds()
+		if o := s.grp.stripe[q]; o != nil && !o.since.IsZero() && now.Sub(o.since) >= ramp {
+			return stripeRampFloor + (1-stripeRampFloor)*age.Seconds()/ramp.Seconds()
 		}
 	}
 	return 1

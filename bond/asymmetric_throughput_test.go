@@ -24,6 +24,34 @@ type delayedDatagram struct {
 // asymStrict runs the sim with strict duplication: bulk waits for its second copy to fit.
 var asymStrict bool
 
+// Opt-in realism for the simulation, all off by default so the existing tests are unchanged.
+//   - simJitter[i] adds a pseudo-random extra one-way delay in [0, simJitter[i]) to each frame on line i.
+//   - simOutages blackholes a line (both directions) for dur at the start of every period, after offset.
+//   - simBuckets, when non-nil, receives the bytes delivered in each second of the measured window.
+var (
+	simJitter  []time.Duration
+	simOutages []simOutage
+	simBuckets *[]uint64
+	// simWire, when non-nil, accumulates the bytes each line carried toward the server (everything: payload, copies, parity).
+	simWire *[]uint64
+	// simObserve, when set, is called as the measured window runs, to inspect the sender.
+	simObserve func(now time.Time, s *Sender, measured time.Duration)
+)
+
+type simOutage struct {
+	path                int
+	offset, period, dur time.Duration
+}
+
+func simBlackholed(path int, sinceStart time.Duration) bool {
+	for _, o := range simOutages {
+		if o.path == path && sinceStart >= o.offset && (sinceStart-o.offset)%o.period < o.dur {
+			return true
+		}
+	}
+	return false
+}
+
 func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []time.Duration, stripeMbps, seconds float64) (totalMbit float64, perPathBytes []uint64) {
 	t.Helper()
 	uplinks := len(mbps)
@@ -74,11 +102,22 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		}
 		return 0
 	}
+	simEpoch := now
+	jitterState := uint64(0x9e3779b97f4a7c15)
 	push := func(toServer bool, d Datagram, sentAt time.Time) {
 		i := pathOf(toServer, d)
+		if simBlackholed(i, sentAt.Sub(simEpoch)) {
+			return // the line is down: the frame is lost
+		}
 		free := &wireFreeToServer[i]
 		if !toServer {
 			free = &wireFreeToClient[i]
+		}
+		if simWire != nil && toServer {
+			for len(*simWire) <= i {
+				*simWire = append(*simWire, 0)
+			}
+			(*simWire)[i] += uint64(len(d.Frame) + 28)
 		}
 		start := sentAt
 		if free.After(start) {
@@ -86,10 +125,16 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		}
 		serialize := time.Duration(float64(len(d.Frame)+28) * 8 / (mbps[i] * 1e6) * float64(time.Second))
 		*free = start.Add(serialize)
-		pending = append(pending, delayedDatagram{start.Add(serialize).Add(oneWayDelay[i]), toServer, d})
+		extra := time.Duration(0)
+		if i < len(simJitter) && simJitter[i] > 0 {
+			jitterState = jitterState*6364136223846793005 + 1442695040888963407
+			extra = time.Duration(jitterState>>33) % simJitter[i]
+		}
+		pending = append(pending, delayedDatagram{start.Add(serialize).Add(oneWayDelay[i]).Add(extra), toServer, d})
 	}
 	perPath := make([]uint64, uplinks)
 	var delivered uint64
+	var measureStart time.Time
 	// drain processes every in-flight frame due by upTo, in arrival order, including whatever
 	// replies and resends that processing itself produces (which may arrive even later).
 	drain := func(upTo time.Time) {
@@ -111,6 +156,13 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 					t.Fatal(err)
 				}
 				for _, p := range res.Deliver {
+					if simBuckets != nil && !measureStart.IsZero() && !it.at.Before(measureStart) {
+						b := int(it.at.Sub(measureStart) / time.Second)
+						for len(*simBuckets) <= b {
+							*simBuckets = append(*simBuckets, 0)
+						}
+						(*simBuckets)[b] += uint64(len(p))
+					}
 					delivered += uint64(len(p))
 					perPath[it.d.Local] += uint64(len(p))
 				}
@@ -179,11 +231,15 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 	writer := func(d Datagram) error { push(true, d, now); return nil }
 	payload := make([]byte, 1000)
 	start := now
+	measureStart = now
 	nextTick := now
 	for now.Sub(start) < time.Duration(seconds*float64(time.Second)) {
 		if !now.Before(nextTick) {
 			tick()
 			nextTick = now.Add(2 * time.Millisecond)
+		}
+		if simObserve != nil {
+			simObserve(now, sender, now.Sub(start))
 		}
 		ok, next, err := sender.Bulk(payload, "virtual", now, writer)
 		if err != nil {
