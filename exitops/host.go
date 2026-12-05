@@ -43,6 +43,26 @@ type SSHHost struct {
 }
 
 func (h SSHHost) Run(ctx context.Context, command string, stdin []byte, timeout time.Duration) ([]byte, error) {
+	var out []byte
+	var err error
+	// ssh exits 255 when the connection itself fails (sshd rate limiting a burst of connections, a network blip);
+	// retry those with a growing pause. Commands run through here are idempotent.
+	for attempt := 0; attempt < 4; attempt++ {
+		var code int
+		out, code, err = h.runOnce(ctx, command, stdin, timeout)
+		if err == nil || code != 255 {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return out, err
+		case <-time.After(time.Duration(attempt+1) * 4 * time.Second):
+		}
+	}
+	return out, err
+}
+
+func (h SSHHost) runOnce(ctx context.Context, command string, stdin []byte, timeout time.Duration) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	args := append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8"}, h.Args...)
@@ -53,9 +73,13 @@ func (h SSHHost) Run(ctx context.Context, command string, stdin []byte, timeout 
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return out.Bytes(), fmt.Errorf("ssh %s: %w: %s", h.Dest, err, strings.TrimSpace(errb.String()))
+		code := -1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		return out.Bytes(), code, fmt.Errorf("ssh %s: %w: %s", h.Dest, err, strings.TrimSpace(errb.String()))
 	}
-	return out.Bytes(), nil
+	return out.Bytes(), 0, nil
 }
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
