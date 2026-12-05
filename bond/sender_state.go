@@ -53,7 +53,10 @@ func (s *Sender) SnapshotState() SenderState {
 	for e := s.repairOrder.Front(); e != nil; e = e.Next() {
 		entry := e.Value.(*repairEntry)
 		state.Repairs = append(state.Repairs, RepairEntryState{
-			Key: entry.key, Payload: append([]byte(nil), entry.payload...), At: entry.at,
+			// The payload is shared, not copied: a cached payload is never modified once stored (it is dropped
+			// whole, and the standby apply path below replaces it with a fresh slice). Copying every cached
+			// payload for every snapshot cost tens of MB of garbage per 100 ms on the exit.
+			Key: entry.key, Payload: entry.payload, At: entry.at,
 			Attempts: entry.attempts, Sent: entry.sent, Lost: entry.lost,
 		})
 	}
@@ -203,7 +206,8 @@ func (s *Sender) ApplyReplicatedStateDelta(state SenderState) error {
 	}
 	for _, saved := range state.Repairs {
 		if entry := s.repairs[saved.Key]; entry != nil {
-			entry.payload = append(entry.payload[:0], saved.Payload...)
+			// A fresh slice, never an in-place rewrite: snapshots share cached payloads (see SnapshotState).
+			entry.payload = append([]byte(nil), saved.Payload...)
 			entry.at, entry.attempts, entry.sent, entry.lost = saved.At, saved.Attempts, saved.Sent, saved.Lost
 			continue
 		}
