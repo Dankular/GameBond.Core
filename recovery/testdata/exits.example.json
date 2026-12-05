@@ -1,0 +1,55 @@
+{
+  "interval": 5,
+  "failures": 6,
+  "good_after": 300,
+  "max_recoveries": 3,
+  "window": 600,
+  "lock_ttl": 900,
+  "state_dir": "/var/lib/gb-recovery",
+  "exits": [
+    {
+      "name": "ionos",
+      "ssh": "root@194.164.124.139",
+      "ssh_args": [
+        "-i",
+        "/etc/gb-recovery/id_ed25519",
+        "-o",
+        "UserKnownHostsFile=/etc/gb-recovery/known_hosts",
+        "-o",
+        "StrictHostKeyChecking=yes"
+      ],
+      "container": "gamebond-exit-server-1",
+      "workdir": "/opt/gamebond/releases/exit-64b7d7a",
+      "project": "gamebond-exit",
+      "compose_files": [
+        "compose.yaml",
+        "compose.backbone.legacy.yaml"
+      ],
+      "config": "configs/server.json",
+      "guard": "l2.bridge",
+      "default_mode": "primary"
+    },
+    {
+      "name": "apps",
+      "ssh": "root@138.199.201.16",
+      "ssh_args": [
+        "-i",
+        "/etc/gb-recovery/id_ed25519",
+        "-o",
+        "UserKnownHostsFile=/etc/gb-recovery/known_hosts",
+        "-o",
+        "StrictHostKeyChecking=yes"
+      ],
+      "container": "gamebond-native-server-1",
+      "workdir": "/opt/gamebond/releases/native-live",
+      "project": "gamebond-native",
+      "compose_files": [
+        "compose.yaml",
+        "compose.backbone.legacy.yaml"
+      ],
+      "config": "configs/local-server.json",
+      "guard": "l2.segment_remote_address",
+      "default_mode": "passthrough"
+    }
+  ]
+}
