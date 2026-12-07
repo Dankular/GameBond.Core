@@ -83,18 +83,18 @@ type Budget struct {
 	// lossEWAt is when lossEWMA last took in a measurement (0: never set, fall back to lossAt).
 	// lossAt moves on any epoch that retired bytes, but the smoothed value only moves on a
 	// bigger one, so a trickle of traffic must not keep an old high estimate looking fresh.
-	lossEWAt float64
-	epochSent, epochDelivered, epochBulkWire, epochUnpacedWire, epochRetired            float64
-	pressureAt                                                                          float64
-	hasPressure, pressureActive                                                         bool
-	epochPressure, epochPacingWait, waitUntil, pressureRatio, lossRatio, lossAt         float64
-	growthAppLimited, appLimited, startup                                               bool
-	growthUtilization, growthAllowance, pacingWaitRatio, deliveryRate                   float64
-	congestionEpochs, delaySamples, startupIncreases                                    uint64
-	delayBackoffs                                                                       uint64
-	delayAboveSince                                                                     float64
-	delayAbove                                                                          bool
-	delayControl                                                                        bool
+	lossEWAt                                                                    float64
+	epochSent, epochDelivered, epochBulkWire, epochUnpacedWire, epochRetired    float64
+	pressureAt                                                                  float64
+	hasPressure, pressureActive                                                 bool
+	epochPressure, epochPacingWait, waitUntil, pressureRatio, lossRatio, lossAt float64
+	growthAppLimited, appLimited, startup                                       bool
+	growthUtilization, growthAllowance, pacingWaitRatio, deliveryRate           float64
+	congestionEpochs, delaySamples, startupIncreases                            uint64
+	delayBackoffs                                                               uint64
+	delayAboveSince                                                             float64
+	delayAbove                                                                  bool
+	delayControl                                                                bool
 	// delayAssertive also cuts the rate on a modest standing queue while the
 	// path carries real traffic (>= half the rate). Plain delay control waits for
 	// 25 ms of queue and a saturated rate, which a TCP-limited download never

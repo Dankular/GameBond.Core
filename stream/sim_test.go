@@ -1,13 +1,13 @@
 package stream
 
 import (
-	"os"
-	"strconv"
-	"strings"
 	"container/heap"
 	"fmt"
 	"math/rand"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,7 +97,7 @@ type simSpec struct {
 	MinUtil    float64
 	MaxRetx    float64
 	MaxTO      uint64
-	Fair       float64 // minimum Jain fairness index across flows
+	Fair       float64       // minimum Jain fairness index across flows
 	MaxRTTOver time.Duration // slowest acceptable mean queue delay over the base round trip
 	ChunkGap   time.Duration
 	// Allow models the transport's own per-link budget: a token bucket in bytes/second.

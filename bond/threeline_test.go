@@ -45,7 +45,7 @@ type lineSim struct {
 	// packets arrived (seqOn), and how many were sent (bulkSent).
 	seqOn    bool
 	srv      *Sender // the exit's sender, when serverRepair is on: it asks for holes and answers repairs
-	seqUDP   bool // numbered packets are UDP (no repair cache, parity only) instead of TCP
+	seqUDP   bool    // numbered packets are UDP (no repair cache, parity only) instead of TCP
 	bulkSent uint64
 	seqSeen  map[uint64]int
 }

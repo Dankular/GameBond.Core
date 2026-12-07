@@ -16,8 +16,8 @@ type model struct {
 	rate   float64       // bytes/second
 	base   time.Duration // one-way propagation
 	jitter time.Duration
-	maxQ   time.Duration // buffer, as queueing delay
-	loss   float64       // random loss
+	maxQ   time.Duration                     // buffer, as queueing delay
+	loss   float64                           // random loss
 	spike  func(now time.Time) time.Duration // extra delay (Starlink handovers)
 	mu     sync.Mutex
 	free   time.Time

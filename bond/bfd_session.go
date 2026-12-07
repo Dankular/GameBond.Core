@@ -24,7 +24,7 @@ type BFDReceiveResult struct {
 // negotiation. It deliberately has no socket or path lookup: the encapsulation
 // must demultiplex a packet to this session before calling Receive.
 type StandardBFDSession struct {
-	localDiscriminator uint32
+	localDiscriminator  uint32
 	remoteDiscriminator uint32
 	state               BFDState
 	diagnostic          uint8
@@ -133,14 +133,14 @@ func (s *StandardBFDSession) ControlPacket(final bool) (BFDControlPacket, error)
 		return BFDControlPacket{}, ErrFrame
 	}
 	return BFDControlPacket{
-		Version:              1,
-		Diagnostic:           s.diagnostic,
-		State:                s.state,
-		Poll:                 s.pollPending && !final,
-		Final:                final,
-		DetectMultiplier:     s.detectMultiplier,
-		MyDiscriminator:      s.localDiscriminator,
-		YourDiscriminator:    s.remoteDiscriminator,
+		Version:               1,
+		Diagnostic:            s.diagnostic,
+		State:                 s.state,
+		Poll:                  s.pollPending && !final,
+		Final:                 final,
+		DetectMultiplier:      s.detectMultiplier,
+		MyDiscriminator:       s.localDiscriminator,
+		YourDiscriminator:     s.remoteDiscriminator,
 		DesiredMinTXInterval:  uint32(desiredTX / time.Microsecond),
 		RequiredMinRXInterval: uint32(s.requiredMinRX / time.Microsecond),
 	}, nil

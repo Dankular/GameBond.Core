@@ -114,7 +114,7 @@ func TestRFC8867VariableCapacitySingleFlow(t *testing.T) {
 			delayN += s.delays
 			rateSum += s.rateMbps
 		}
-		duration := float64(epoch.end-epoch.start)
+		duration := float64(epoch.end - epoch.start)
 		goodput := float64(rx) * 8 / duration / 1e6
 		lossRate := float64(loss) / math.Max(1, float64(tx))
 		meanDelay := delaySum / math.Max(1, float64(delayN)) * 1000

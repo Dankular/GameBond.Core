@@ -110,28 +110,28 @@ type Conn struct {
 
 	// Send side. sndBuf holds stream bytes from sndBase (everything below is
 	// acknowledged and gone).
-	sndBuf         []byte
-	sndBase        uint64
-	sndNxt         uint64 // next never-sent offset
-	finQueued      bool
-	finSent        bool
-	finAcked       bool
-	finOff         uint64
-	nextPN         uint64
-	inflight       map[uint64]*sentPacket
-	order          []uint64 // packet numbers in send order
-	retx           []chunk
-	acked          []span // acknowledged stream ranges above sndBase (sorted, disjoint)
-	peerWindow     uint64
-	peerRcvNxt     uint64 // the peer's cumulative acknowledgement: the window is measured from here
-	largestAck     uint64
-	hasAck         bool
-	lastAckSent    time.Time
-	timeouts       int
-	paceNext       time.Time
-	probes         int // retransmissions allowed past the window after a timeout
-	lastPoll       time.Time
-	pollGap        time.Duration // how far apart the caller really polls: the pacer must bridge it
+	sndBuf      []byte
+	sndBase     uint64
+	sndNxt      uint64 // next never-sent offset
+	finQueued   bool
+	finSent     bool
+	finAcked    bool
+	finOff      uint64
+	nextPN      uint64
+	inflight    map[uint64]*sentPacket
+	order       []uint64 // packet numbers in send order
+	retx        []chunk
+	acked       []span // acknowledged stream ranges above sndBase (sorted, disjoint)
+	peerWindow  uint64
+	peerRcvNxt  uint64 // the peer's cumulative acknowledgement: the window is measured from here
+	largestAck  uint64
+	hasAck      bool
+	lastAckSent time.Time
+	timeouts    int
+	paceNext    time.Time
+	probes      int // retransmissions allowed past the window after a timeout
+	lastPoll    time.Time
+	pollGap     time.Duration // how far apart the caller really polls: the pacer must bridge it
 
 	// Congestion control and delivery-rate sampling.
 	cc              *congestion
@@ -170,7 +170,7 @@ type Stats struct {
 	PacketsSent, PacketsRecv, Retransmits, SpuriousRetx uint64
 	BytesAcked, BytesDelivered                          uint64
 	Timeouts                                            uint64
-	InFlight                                            int    // bytes in flight when sampled (set by Stream.Stats)
+	InFlight                                            int // bytes in flight when sampled (set by Stream.Stats)
 	DropWindow, DropOOO                                 uint64
 	DroppedData                                         uint64 // data packets discarded without being stored (not acknowledged)
 }

@@ -137,7 +137,7 @@ func TestComponentHealthIsEdgeTriggeredAndBounded(t *testing.T) {
 	j := newOutageJournal()
 	t0 := time.Unix(9000, 0)
 	j.Component(t0, "driver:packet_filter", true, "") // healthy at first sight: remembered, not journalled
-	for i := 0; i < 1000; i++ {                      // polling an unchanged state costs nothing
+	for i := 0; i < 1000; i++ {                       // polling an unchanged state costs nothing
 		j.Component(t0.Add(time.Duration(i)*time.Millisecond), "driver:packet_filter", true, "")
 	}
 	if n := len(j.Events()); n != 0 {

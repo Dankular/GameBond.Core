@@ -112,7 +112,10 @@ func (b *LinuxBackend) CPUCount() int {
 	return n
 }
 
-func percent(value float64) float64 {v,_:=strconv.ParseFloat(strconv.FormatFloat(value,'f',1,64),64);return v}
+func percent(value float64) float64 {
+	v, _ := strconv.ParseFloat(strconv.FormatFloat(value, 'f', 1, 64), 64)
+	return v
+}
 
 func (b *LinuxBackend) VirtualMemory() Memory {
 	v, err := mem.VirtualMemoryWithContext(b.ctx())
@@ -265,7 +268,7 @@ func (b *LinuxBackend) NetIfStats() (map[string]IfStat, error) {
 			speed, _ = strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
 			speed = max(0, speed)
 		}
-		out[v.Name] = IfStat{Up:v.Flags&net.FlagUp!=0 && v.Flags&net.FlagRunning!=0, Speed: speed}
+		out[v.Name] = IfStat{Up: v.Flags&net.FlagUp != 0 && v.Flags&net.FlagRunning != 0, Speed: speed}
 	}
 	return out, nil
 }

@@ -124,7 +124,7 @@ type IPv4Info struct {
 	Protocol, DSCP                byte
 	Fragmented                    bool
 	HeaderLength, TransportOffset int
-	Length                        int // total IPv4 packet length
+	Length                        int    // total IPv4 packet length
 	Flow                          string // normalized bidirectional key used by policy/quality tracking
 	QueueFlow                     string // directional binary IP tuple used by RFC 8290 flow hashing
 	TCPControl                    bool

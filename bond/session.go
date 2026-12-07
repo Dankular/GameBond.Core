@@ -12,7 +12,7 @@ type SessionOptions struct {
 	// delivered in authenticated READY responses. It contains no lease data.
 	GatewayProvisioning *GatewayProvisioning
 	// State, when set, is polled for a word announced to clients ("updating").
-	State    func() string
+	State func() string
 	// Load, when set, is polled for the host load report sent to clients every few seconds (see load.go).
 	Load     func() []byte
 	MTU      int

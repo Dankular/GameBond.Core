@@ -51,7 +51,7 @@ type SenderStats struct {
 	AggregateWindowSentBytes                                                                 uint64
 	// Datagrams refused because they exceed the session's datagram limit. Nothing else says so: the caller
 	// gets ErrFrame, so these counters are the only trace of a limit that is smaller than the traffic.
-	RefusedOversize, RefusedOversizeLargest, DatagramLimit                                                                                                                                                                                                                                                                                                                                                                                                             uint64
+	RefusedOversize, RefusedOversizeLargest, DatagramLimit                                                                                                                                                                                                                                                                                                                                                                                                                                          uint64
 	PayloadPackets, PayloadBytes, Copies, StripedPackets, PriorityCopies, TCPControlPackets, WireLimited, SocketErrors, RepairCopies, RepairRequests, RepairUnavailableSent, RepairExhausted, RepairNANotCached, RepairNAAged, RepairNAAttempts, RepairThrottled, MTUNoFit, FailoverSuspected, FailoverRecovered, FailoverReplayed, FailoverReplayDropped, LossSteered, BulkDuplicates, BulkDupSkipped, ParitySent, FlowsPinned, FastReroutes, PinSpills, HeavyStriped, BackboneCopies, StripePaths uint64
 	// Selective-acknowledgement loss handling: frames seen lost on a path, answered by an
 	// immediate resend, held back because a sibling copy may still arrive, or not
@@ -91,7 +91,7 @@ type Sender struct {
 	heat              float64 // decaying count of recently lost frames
 	heatAt            time.Time
 	strictDuplication bool
-	burst             burstModel // how losses cluster (burstmodel.go)
+	burst             burstModel      // how losses cluster (burstmodel.go)
 	deferred          []deferredFrame // staggered parity rows waiting for their time
 	lru               list.List
 	bulkClock         float64
@@ -116,8 +116,8 @@ type Sender struct {
 	calmChecked       time.Time
 	calm              bool
 	grp               groupConfig // named line groups, backbone copies, per-path stripe state (groups.go, stripe.go)
-	lossTiered        bool // tests only: loss-driven parity/duplication instead of always duplicating
-	labMode           bool // preserve modeled path loss and delay instead of adaptively masking them
+	lossTiered        bool        // tests only: loss-driven parity/duplication instead of always duplicating
+	labMode           bool        // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
 	failoverBeforeLab bool
 	lossTracking      bool
@@ -547,6 +547,7 @@ func (s *Sender) Urgent(payload []byte, replicate bool, now time.Time, writer Da
 	}
 	return sent, nil
 }
+
 // copiesMatchPeerExpectation reports whether paths covers every line the peer's copy ledger will
 // expect a priority copy on. Without groups it always does.
 func (s *Sender) copiesMatchPeerExpectation(paths []*receivePath, now time.Time) bool {
