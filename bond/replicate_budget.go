@@ -9,6 +9,7 @@ import (
 type ReplicateBudget struct {
 	mu       sync.Mutex
 	bytesPS  float64
+	all      bool // unlimited: every packet is copied, no budget
 	capacity float64
 	tokens   float64
 	at       time.Time
@@ -16,10 +17,12 @@ type ReplicateBudget struct {
 	limited  uint64
 }
 
-// Set enables the budget at mbps of extra copy bandwidth; 0 turns it off.
+// Set enables the budget at mbps of extra copy bandwidth; 0 turns it off and a negative value (-1) copies every
+// packet with no budget.
 func (b *ReplicateBudget) Set(mbps float64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.all = mbps < 0
 	if mbps <= 0 {
 		b.bytesPS = 0
 		return
@@ -36,7 +39,15 @@ func (b *ReplicateBudget) Set(mbps float64) {
 func (b *ReplicateBudget) Mark(p *QueuedPacket, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.bytesPS <= 0 || p.Replicate {
+	if p.Replicate {
+		return
+	}
+	if b.all {
+		b.copied++
+		p.Replicate = true
+		return
+	}
+	if b.bytesPS <= 0 {
 		return
 	}
 	if !b.at.IsZero() {

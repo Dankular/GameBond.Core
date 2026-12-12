@@ -93,3 +93,25 @@ func TestSessionReplicateAllWritesACopyPerPath(t *testing.T) {
 		t.Fatalf("with the budget the packet must go out on both paths, got %d", got)
 	}
 }
+
+func TestReplicateBudgetUnlimitedCopiesEverything(t *testing.T) {
+	var b ReplicateBudget
+	b.Set(-1)
+	now := time.Now()
+	for i := 0; i < 100000; i++ {
+		p := QueuedPacket{Payload: make([]byte, 1400)}
+		b.Mark(&p, now)
+		if !p.Replicate {
+			t.Fatalf("packet %d was not copied with no budget", i)
+		}
+	}
+	if copied, limited := b.Stats(); copied != 100000 || limited != 0 {
+		t.Fatalf("copied=%d limited=%d", copied, limited)
+	}
+	b.Set(0)
+	p := QueuedPacket{Payload: []byte{1}}
+	b.Mark(&p, now)
+	if p.Replicate {
+		t.Fatal("0 must turn it off again")
+	}
+}
