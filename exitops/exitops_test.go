@@ -43,6 +43,10 @@ func (f *fake) Run(_ context.Context, cmd string, stdin []byte, _ time.Duration)
 			return nil, nil
 		}
 		return nil, errors.New("refused")
+	case strings.HasPrefix(cmd, "mkdir -p") && strings.Contains(cmd, "&& mv "):
+		i := strings.LastIndex(cmd, "mv ")
+		f.files[strings.Trim(strings.Fields(cmd[i:])[2], "'")] = stdin
+		return nil, nil
 	case strings.HasPrefix(cmd, "cat > "):
 		i := strings.LastIndex(cmd, "mv ")
 		f.files[strings.Trim(strings.Fields(cmd[i:])[2], "'")] = stdin
@@ -339,5 +343,39 @@ func TestCleanupArchivesBeforeDeletingAndKeepsLiveFiles(t *testing.T) {
 	tarIdx := strings.Contains(cmds[len(cmds)-3], "tar -czf") || strings.Contains(cmds[len(cmds)-2], "tar -czf")
 	if !tarIdx {
 		t.Fatalf("no archive step before delete: %v", cmds[len(cmds)-3:])
+	}
+}
+
+func TestDeployWritesManagedFilesAndRestoresThemOnRollback(t *testing.T) {
+	f := newFake()
+	f.health = "unhealthy"
+	f.healOnUp = 2
+	f.files["/w/deploy.env"] = []byte("GAMEBOND_IMAGE=old\n")
+	f.files["/w/configs/server.json"] = []byte(`{"l2":{"bridge":{}},"old":true}`)
+	o := opts()
+	o.Files = []ManagedFile{
+		{Path: "/w/configs/server.json", Data: []byte(`{"l2":{"bridge":{}},"new":true}`), Mode: "644"},
+		{Path: "/w/secrets/wg.key", Data: []byte("key\n"), Mode: "600"},
+	}
+	res, err := (&Deployer{Host: f}).Deploy(context.Background(), node, o)
+	if err == nil || !res.RolledBack {
+		t.Fatalf("an unhealthy deploy must roll back: err=%v res=%+v", err, res)
+	}
+	if got := string(f.files["/w/configs/server.json"]); got != `{"l2":{"bridge":{}},"old":true}` {
+		t.Fatalf("config not restored: %s", got)
+	}
+}
+
+func TestDeployManagedFilesAreWrittenWhenHealthy(t *testing.T) {
+	f := newFake()
+	f.files["/w/deploy.env"] = []byte("GAMEBOND_IMAGE=old\n")
+	f.files["/w/configs/server.json"] = []byte(`{"l2":{"bridge":{}}}`)
+	o := opts()
+	o.Files = []ManagedFile{{Path: "/w/secrets/wg.key", Data: []byte("key\n"), Mode: "600"}}
+	if _, err := (&Deployer{Host: f}).Deploy(context.Background(), node, o); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.files["/w/secrets/wg.key"]) != "key\n" {
+		t.Fatalf("managed file not written: %q", f.files["/w/secrets/wg.key"])
 	}
 }
