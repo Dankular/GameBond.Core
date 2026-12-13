@@ -28,9 +28,6 @@ type SessionOptions struct {
 	GamePorts                []uint16
 	QoS                      QoSSettings
 	Redundant                bool
-	// ReplicateAllMbps duplicates every packet within this many Mbit/s of extra copies, also when Redundant is off
-	// (bonding_mode requires it off). 0 = off.
-	ReplicateAllMbps float64
 	// Optional behaviours, all off by default like the Python server.
 	LossTracking, PathMTUDiscovery, FailoverReplay bool
 	// L2 carries Ethernet frames (a Data payload behind L2Marker) between the peers' bridged
@@ -67,7 +64,6 @@ type Session struct {
 	classifier *Classifier
 	qos        *AdaptiveQoS
 	options    SessionOptions
-	repl       ReplicateBudget
 	stats      SessionStats
 	peer       [16]byte
 	hasPeer    bool
@@ -140,7 +136,6 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	transmit.SetQoS(qos)
 	inject, _ := NewInjectionQueue(1024, 4*1024*1024)
 	sess := &Session{Receiver: r, Sender: sender, Transmit: transmit, Inject: inject, classifier: classifier, qos: qos, options: options}
-	sess.repl.Set(options.ReplicateAllMbps)
 	return sess, nil
 }
 func (s *Session) syncPeer() {
@@ -260,10 +255,8 @@ func (s *Session) TUN(packet []byte, now time.Time) bool {
 	s.stats.OutboundPackets++
 	s.stats.OutboundBytes += uint64(len(packet))
 	p := queued(packet, c, now)
-	if s.options.Redundant {
-		p.Replicate = true
-	}
-	s.repl.Mark(&p, now)
+	// Every packet is duplicated across all paths; the receiver keeps the first copy to arrive.
+	p.Replicate = true
 	return s.Transmit.EnqueueAt(p, now)
 }
 func (s *Session) Pump(now time.Time, writer DatagramWriter, inject func([]byte) error) (time.Time, error) {
