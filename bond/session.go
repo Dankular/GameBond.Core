@@ -255,8 +255,11 @@ func (s *Session) TUN(packet []byte, now time.Time) bool {
 	s.stats.OutboundPackets++
 	s.stats.OutboundBytes += uint64(len(packet))
 	p := queued(packet, c, now)
-	// Every packet is duplicated across all paths; the receiver keeps the first copy to arrive.
-	p.Replicate = true
+	// Duplication is the sender's default for every packet (see protectionLevel) and travels the normal paced,
+	// CoDel-managed queue. Only the explicit redundant mode promotes a packet to the priority queue.
+	if s.options.Redundant {
+		p.Replicate = true
+	}
 	return s.Transmit.EnqueueAt(p, now)
 }
 func (s *Session) Pump(now time.Time, writer DatagramWriter, inject func([]byte) error) (time.Time, error) {

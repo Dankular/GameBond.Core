@@ -145,8 +145,8 @@ func TestSessionLearnsReturnQoSAndCountsActualDeviceWrites(t *testing.T) {
 		t.Fatal("return packet not accepted")
 	}
 	queued := s.Transmit.priority.Front().Value.(QueuedPacket)
-	if queued.Tag != 26 || !queued.Priority || !queued.Replicate {
-		t.Fatal("return call profile lost or packet not duplicated")
+	if queued.Tag != 26 || !queued.Priority || queued.Replicate {
+		t.Fatal("return call profile lost")
 	}
 }
 func TestInjectionBackpressureAdmitsControlAndExpiredPacketsDoNotLeak(t *testing.T) {
