@@ -250,3 +250,60 @@ func TestDeviceUDPIsGamePriorityExceptDNSAndQUIC(t *testing.T) {
 		t.Fatal("non-device traffic promoted")
 	}
 }
+
+func TestSessionCompactFramesAreSmallerAndExpandToTheSameBond(t *testing.T) {
+	f := newReceiverFixture(t)
+	options := DefaultSessionOptions()
+	options.InitialRate = 10
+	options.Redundant = true
+	options.CompactFrames = true
+	s, err := NewSession(f.c.key[:], f.c.Session[:], options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addresses := []netip.AddrPort{f.endpoint, netip.MustParseAddrPort("127.0.0.1:1235")}
+	var replies []Datagram
+	writer := func(d Datagram) error { replies = append(replies, d); return nil }
+	for i, endpoint := range addresses {
+		hello, _ := f.c.Encode(Hello, bytes.Repeat([]byte{byte(4 + i)}, 16))
+		if err = s.UDP(hello, endpoint, f.now, writer); err != nil {
+			t.Fatal(err)
+		}
+		challenge, err := f.c.Decode(replies[len(replies)-1].Frame)
+		if err != nil || challenge.Header.Kind != Challenge {
+			t.Fatal("bad challenge", err)
+		}
+		if IsCompact(replies[len(replies)-1].Frame) {
+			t.Fatal("handshake frames must stay full GB03 so the peer learns the sender prefix")
+		}
+		reset, _ := f.c.Encode(Reset, challenge.Payload)
+		if err = s.UDP(reset, endpoint, f.now, writer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wire []Datagram
+	if !s.TUN(reverseUDP(udpPacket(1234, 443, 0)), f.now) {
+		t.Fatal("session rejected outbound packet")
+	}
+	if _, err = s.Pump(f.now, func(d Datagram) error {
+		if IsCompact(d.Frame) {
+			wire = append(wire, d)
+		}
+		return nil
+	}, func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) != 2 {
+		t.Fatalf("want both copies on the wire in compact form, got %d", len(wire))
+	}
+	for _, d := range wire {
+		full, err := f.c.Expand(d.Frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packet, err := f.c.Decode(full)
+		if err != nil || (packet.Header.Kind != Data && packet.Header.Kind != DataCopy) || len(full)-len(d.Frame) != 31 {
+			t.Fatalf("kind %d saving %d err %v", packet.Header.Kind, len(full)-len(d.Frame), err)
+		}
+	}
+}

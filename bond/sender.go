@@ -91,6 +91,8 @@ type Sender struct {
 	heat              float64 // decaying count of recently lost frames
 	heatAt            time.Time
 	strictDuplication bool
+	// compact sends payload frames in the 30-byte wire form (codec_compact.go); receivers always accept both.
+	compact bool
 	burst             burstModel      // how losses cluster (burstmodel.go)
 	deferred          []deferredFrame // staggered parity rows waiting for their time
 	lru               list.List
@@ -366,8 +368,12 @@ func (s *Sender) writeFrame(d Datagram, p *receivePath, now time.Time, writer Da
 		s.cancelProbe(d)
 		return false
 	}
-	err := writer(d)
-	s.r.Sent(d, err)
+	wire := d
+	if s.compact && isPayloadKind(d.Frame) {
+		wire.Frame = Compact(d.Frame)
+	}
+	err := writer(wire)
+	s.r.Sent(wire, err)
 	if err != nil {
 		s.stats.SocketErrors++
 		s.cancelProbe(d)
@@ -375,7 +381,7 @@ func (s *Sender) writeFrame(d Datagram, p *receivePath, now time.Time, writer Da
 	}
 	if p != nil {
 		if p.policy != nil {
-			p.pacer.Sent(len(d.Frame)+28, timestamp)
+			p.pacer.Sent(len(wire.Frame)+28, timestamp)
 		}
 		kind := d.Frame[36]
 		if kind != Data && kind != Striped {
@@ -849,6 +855,10 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 // SetStrictDuplication makes duplicated bulk wait for its second copy to fit instead of falling
 // back to parity: delivery then caps at the slower line, with every packet fully duplicated.
 func (s *Sender) SetStrictDuplication(on bool) { s.strictDuplication = on }
+
+// SetCompactFrames sends payload-kind frames in the compact wire form. Enable it only once every peer runs a build
+// whose receiver expands compact frames.
+func (s *Sender) SetCompactFrames(on bool) { s.compact = on }
 
 // copyGate keeps duplicated bulk from outrunning its own protection. In duplicate mode every packet
 // is meant to go out twice, but the second copy is refused when the other line's wire pacer is

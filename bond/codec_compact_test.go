@@ -5,71 +5,73 @@ import (
 	"testing"
 )
 
-func TestCompactFrameRoundTripsAndSavesThirtyOneBytes(t *testing.T) {
-	client, server := testCodec(t, "client"), testCodec(t, "server")
-	payload := bytes.Repeat([]byte{7}, 1000)
-	long, _ := client.Encode(Striped, payload)
-	short, err := client.EncodeCompact(Striped, payload)
-	if err != nil {
+func learned(t *testing.T, client, server *Codec) {
+	t.Helper()
+	f, _ := client.Encode(Hello, []byte("hi"))
+	if _, err := server.Decode(f); err != nil {
 		t.Fatal(err)
-	}
-	if len(long)-len(short) != 31 || len(short) != len(payload)+CompactOverhead {
-		t.Fatalf("saving %d, frame %d", len(long)-len(short), len(short))
-	}
-	if !IsCompact(short) || IsCompact(long) {
-		t.Fatal("formats must be distinguishable by the first byte")
-	}
-	got, err := server.DecodeCompact(short, [][16]byte{client.Prefix})
-	if err != nil || !bytes.Equal(got.Payload, payload) || got.Header.Kind != Striped || got.Header.Prefix != client.Prefix {
-		t.Fatalf("%v %+v", err, got.Header)
 	}
 }
 
-func TestCompactFrameRejectsTamperingWrongSessionAndUnknownSender(t *testing.T) {
+func TestCompactSavesThirtyOneBytesAndDecodesIdentically(t *testing.T) {
 	client, server := testCodec(t, "client"), testCodec(t, "server")
-	frame, _ := client.EncodeCompact(Data, []byte("hello"))
-	known := [][16]byte{client.Prefix}
-	for i := range frame {
-		bad := append([]byte(nil), frame...)
+	learned(t, client, server)
+	payload := bytes.Repeat([]byte{7}, 1000)
+	full, _ := client.Encode(Striped, payload)
+	short := Compact(full)
+	if len(full)-len(short) != 31 || len(short) != len(payload)+CompactOverhead || !IsCompact(short) || IsCompact(full) {
+		t.Fatalf("sizes %d -> %d", len(full), len(short))
+	}
+	rebuilt, err := server.Expand(short)
+	if err != nil || !bytes.Equal(rebuilt, full) {
+		t.Fatalf("expanded frame differs from the original: %v", err)
+	}
+	got, err := server.Decode(rebuilt)
+	if err != nil || !bytes.Equal(got.Payload, payload) {
+		t.Fatal(err)
+	}
+}
+
+func TestCompactRejectsTamperUnknownSenderAndOtherSession(t *testing.T) {
+	client, server := testCodec(t, "client"), testCodec(t, "server")
+	full, _ := client.Encode(Data, []byte("hello"))
+	short := Compact(full)
+	if _, err := server.Expand(short); err == nil {
+		t.Fatal("a sender whose prefix was never seen in a full frame was accepted")
+	}
+	learned(t, client, server)
+	for i := range short {
+		bad := append([]byte(nil), short...)
 		bad[i] ^= 1
-		if _, err := server.DecodeCompact(bad, known); err == nil {
-			t.Fatalf("a flipped bit at byte %d was accepted", i)
+		if _, err := server.Expand(bad); err == nil {
+			t.Fatalf("flipped bit in byte %d accepted", i)
 		}
 	}
-	if _, err := server.DecodeCompact(frame, nil); err == nil {
-		t.Fatal("a sender whose prefix was not learned in the handshake was accepted")
-	}
-	// another session's key: same handle, fails authentication, never a wrong accept
 	other, _ := newCodec(bytes.Repeat([]byte{9}, 32), bytes.Repeat([]byte{8}, 16), "server", [16]byte{})
-	if _, err := other.DecodeCompact(frame, known); err == nil {
+	learned2, _ := newCodec(bytes.Repeat([]byte{9}, 32), bytes.Repeat([]byte{8}, 16), "client", client.Prefix)
+	f, _ := learned2.Encode(Hello, nil)
+	other.Decode(f)
+	if _, err := other.Expand(short); err == nil {
 		t.Fatal("a frame from another session was accepted")
 	}
 }
 
-func TestCompactHandleCollisionOnlyCostsAFailedOpen(t *testing.T) {
+func TestCompactHandleCollisionResolvesToTheRealSender(t *testing.T) {
 	client, server := testCodec(t, "client"), testCodec(t, "server")
-	rival := client.Prefix
-	rival[15] ^= 0xff // same 4-byte handle, different sender
-	frame, _ := client.EncodeCompact(Data, []byte("x"))
-	got, err := server.DecodeCompact(frame, [][16]byte{rival, client.Prefix})
-	if err != nil || got.Header.Prefix != client.Prefix {
-		t.Fatalf("colliding handle must still resolve to the real sender: %v", err)
+	rivalPrefix := client.Prefix
+	rivalPrefix[15] ^= 0xff
+	rival, _ := newCodec(client.key[:], client.Session[:], "client", rivalPrefix)
+	learned(t, rival, server)
+	learned(t, client, server)
+	full, _ := client.Encode(Data, []byte("x"))
+	got, err := server.Expand(Compact(full))
+	if err != nil || !bytes.Equal(got, full) {
+		t.Fatalf("collision not resolved: %v", err)
 	}
 }
 
-func TestCompactAndLegacyShareOneSequenceSpace(t *testing.T) {
-	c := testCodec(t, "client")
-	a, _ := c.Encode(Data, []byte("a"))
-	b, _ := c.EncodeCompact(Data, []byte("b"))
-	d, _ := c.Encode(Data, []byte("c"))
-	seq := func(f []byte, off int) uint64 {
-		var v uint64
-		for _, x := range f[off : off+8] {
-			v = v<<8 | uint64(x)
-		}
-		return v
-	}
-	if !(seq(b, 6) == seq(a, 37)+1 && seq(d, 37) == seq(b, 6)+1) {
-		t.Fatal("a sequence number was reused across formats under one key")
+func TestCompactLeavesNonGB03FramesAlone(t *testing.T) {
+	if got := Compact([]byte("short")); string(got) != "short" {
+		t.Fatal("a short frame was altered")
 	}
 }

@@ -439,6 +439,15 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		r.stats.MalformedBadEndpoint++
 		return out, nil
 	}
+	wireLen := len(frame)
+	if IsCompact(frame) {
+		full, xerr := r.codec.Expand(frame)
+		if xerr != nil {
+			r.stats.AuthenticationErrors++
+			return out, nil
+		}
+		frame = full
+	}
 	packet, err := r.codec.Decode(frame)
 	if err != nil {
 		if err == ErrAuthentication {
@@ -459,10 +468,10 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		return out, nil
 	}
 	r.stats.Authenticated++
-	r.stats.WireRX += uint64(len(frame) + 28)
+	r.stats.WireRX += uint64(wireLen + 28)
 	p := r.paths[key]
 	if p != nil {
-		p.wireRX += uint64(len(frame) + 28)
+		p.wireRX += uint64(wireLen + 28)
 	}
 	if h.Kind >= Hello && h.Kind <= Ready {
 		if r.role == "client" {

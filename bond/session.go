@@ -28,6 +28,8 @@ type SessionOptions struct {
 	GamePorts                []uint16
 	QoS                      QoSSettings
 	Redundant                bool
+	// CompactFrames sends payload frames in the 30-byte wire form. Receivers always accept both forms.
+	CompactFrames bool
 	// Optional behaviours, all off by default like the Python server.
 	LossTracking, PathMTUDiscovery, FailoverReplay bool
 	// L2 carries Ethernet frames (a Data payload behind L2Marker) between the peers' bridged
@@ -116,6 +118,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)
+	sender.SetCompactFrames(options.CompactFrames)
 	if options.LabMode {
 		r.SetLabMode(true)
 	}
