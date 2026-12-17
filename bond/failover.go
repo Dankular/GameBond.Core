@@ -40,6 +40,9 @@ func (s *Sender) atRisk(p *receivePath, now time.Time) bool {
 	if !p.ready || p.last.IsZero() {
 		return false
 	}
+	if p.fast != nil && p.fast.risk.Load() {
+		return true // fast supervision (fastbfd.go): quiet for a few of its intervals
+	}
 	after := math.Max(riskFloor.Seconds(), 1.5*s.r.probeInterval.Seconds()+4*p.jitter)
 	if now.Sub(p.last) >= time.Duration(after*float64(time.Second)) {
 		return true

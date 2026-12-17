@@ -142,6 +142,7 @@ func (p *receivePath) bfdHears(now time.Time) bool {
 func (r *Receiver) bfdReceived(p *receivePath, payload []byte, now time.Time) {
 	p.bfd.seen, p.bfd.rx = true, now
 	p.bfd.peerHears = payload[0]&1 != 0
+	p.fastReceived(payload)
 	r.stats.BFDReceived++
 	r.bfdEvaluate(p, now)
 }
@@ -207,6 +208,12 @@ func (r *Receiver) bfdSend(p *receivePath, now time.Time, out *ReceiveResult) er
 	}
 	body[1] = bfdMultiplier
 	body[2] = byte(bfdInterval / time.Millisecond)
+	if r.fast != nil {
+		body[3] = byte(r.fast.cfg.Interval / fastUnit) // advertises fast supervision to the peer
+		if p.fast != nil && p.fast.fastHears.Load() {
+			body[0] |= fastHearsBit
+		}
+	}
 	r.stats.BFDSent++
 	return r.write(BFD, body[:], p.local, p.endpoint, out)
 }
@@ -236,6 +243,11 @@ func (p *receivePath) bfdStatus(now time.Time) map[string]any {
 	if !b.lastDown.IsZero() {
 		out["last_down_s_ago"] = now.Sub(b.lastDown).Seconds()
 		out["last_cause"] = b.cause
+	}
+	if p.fast != nil && p.fast.peerIv.Load() > 0 {
+		out["fast_risk"] = p.fast.risk.Load()
+		out["fast_risk_events"] = p.fast.downs.Load()
+		out["fast_interval_us"] = p.fast.peerIv.Load() / int64(time.Microsecond)
 	}
 	return out
 }

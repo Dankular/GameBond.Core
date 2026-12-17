@@ -130,6 +130,7 @@ type receivePath struct {
 	peerSup                          []supervisedPath
 	// parked: the adapter is gone; never polled, never ready.
 	parked bool
+	fast   *fastPath // fast supervision state shared with the monitor thread; nil until published
 }
 type pendingProbe struct {
 	at   time.Time
@@ -190,6 +191,7 @@ type Receiver struct {
 	reorderScale         float64   // >= 1: widens the wait while TCP packets keep arriving after it
 	tuneAt               time.Time // last scale review
 	tuneLate, tuneDeliv  uint64
+	fast                 *fastState // fast link supervision (fastbfd.go); nil when off
 }
 
 func NewReceiver(codec *Codec, mtu int) (*Receiver, error) {
@@ -660,6 +662,9 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	if p.touch(now) {
 		r.stats.PathStalls++
 	}
+	if p.fast != nil && r.fast != nil {
+		p.fast.noteRx(r.fast.origin, now)
+	}
 	out.Authenticated = true
 	if h.Sequence > p.lastSequence {
 		p.lastSequence = h.Sequence
@@ -962,6 +967,7 @@ func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 			return out, err
 		}
 	}
+	r.fastPublish(now)
 	if r.probeInterval > 0 {
 		for _, p := range r.paths {
 			if p.parked || !p.ready || now.Sub(p.last) >= r.silenceLimit(p, now) || (p.policy != nil && (p.policy.Blocked || p.policy.Role == Never)) {
