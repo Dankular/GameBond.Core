@@ -46,7 +46,7 @@ const (
 
 type SenderStats struct {
 	// Fast lane (fastlane.go): packets sent down the lane alone, and how often the lane moved to another line.
-	LanePackets, LaneSwitches uint64
+	LanePackets, LaneSwitches, LaneFull uint64
 	// RFC 8084-inspired aggregate congestion backstop. It reduces redundant wire
 	// traffic after persistent congestion; it does not replace per-path control.
 	CongestionBreakerTrips                                                                   uint64
@@ -127,6 +127,7 @@ type Sender struct {
 	laneMbps          float64     // fast lane threshold (fastlane.go); 0 = off
 	lane              *receivePath
 	laneSince         time.Time
+	laneFullAt        map[*receivePath]time.Time
 	labMode           bool        // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
 	failoverBeforeLab bool

@@ -22,6 +22,8 @@ const (
 	// laneQueueMax is the standing queue (smoothed RTT over the minimum) at which a lane counts as full.
 	// Past it the flow goes back to duplicating, so the lane can never sit on a bufferbloated line.
 	laneQueueMax = .040
+	// laneAvoid is how long a line that filled up as the lane is passed over for another.
+	laneAvoid = 30 * time.Second
 )
 
 // laneExtraRows is how many parity rows a lane flow gets on top of the adaptive count (parityRows).
@@ -78,6 +80,15 @@ func (s *Sender) fastLanePath(paths []*receivePath, ready, transit map[*receiveP
 		s.lane = nil
 		return nil
 	}
+	// A lane that has filled up is not the fast line. Remember it, so the next lane is tried on the other line and
+	// the flow settles on whichever line holds the flow without queueing.
+	if s.lane != nil && s.laneFull(s.lane) {
+		if s.laneFullAt == nil {
+			s.laneFullAt = make(map[*receivePath]time.Time)
+		}
+		s.laneFullAt[s.lane] = now
+		s.stats.LaneFull++
+	}
 	var best *receivePath
 	score := math.Inf(1)
 	held := false
@@ -89,7 +100,11 @@ func (s *Sender) fastLanePath(paths []*receivePath, ready, transit map[*receiveP
 			best, held = p, true
 			break
 		}
-		if v := ready[p] + transit[p]; v < score {
+		v := ready[p] + transit[p]
+		if at, ok := s.laneFullAt[p]; ok && now.Sub(at) < laneAvoid {
+			v += 1 // seconds: any untried line goes first
+		}
+		if v < score {
 			best, score = p, v
 		}
 	}
