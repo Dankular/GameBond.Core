@@ -40,6 +40,7 @@ type SessionOptions struct {
 	L2FrameMTU                   int
 	FlowPinning, CoDel           bool
 	StripeAbove                  float64
+	FastLaneAbove                float64 // heavy bulk rides the best line alone, parity as its reserve (fastlane.go); 0 = off
 	ParityRowsMin, ParityRowsMax int
 	DelayControl, DelayAssertive bool
 	ECN                          bool
@@ -115,6 +116,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.EnableFailover(options.FailoverReplay)
 	sender.SetFlowPinning(options.FlowPinning)
 	sender.SetStripeAbove(options.StripeAbove)
+	sender.SetFastLane(options.FastLaneAbove)
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)

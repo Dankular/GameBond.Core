@@ -72,6 +72,13 @@ func (s *Sender) protectionLevel(paths []*receivePath, now time.Time) protection
 // bulkProtect runs after a bulk packet was sent on used: it duplicates the packet
 // on a second ready path or folds it into the flow's parity group.
 func (s *Sender) bulkProtect(f *sendFlow, number uint64, payload []byte, used *receivePath, now time.Time, writer DatagramWriter) {
+	if f.laneOn {
+		// Fast lane: the data went down one line alone; parity on the other line is its reserve, with the
+		// repair cache behind it. Anything that arrives twice is dropped by first-packet-wins as always.
+		s.stats.LanePackets++
+		s.accumulateParity(f, number, payload, used, s.parityPaths(now), now, writer)
+		return
+	}
 	if f.stripeOn {
 		// One copy of each packet, so loss is covered by parity (12.5% at one row, more as loss
 		// heats up) sent on a different path from the data, plus the repair cache.
@@ -248,7 +255,13 @@ func (s *Sender) emitParity(f *sendFlow, used *receivePath, paths []*receivePath
 	if f.fecMask == 0 {
 		return
 	}
-	if rows := s.parityRows(now); rows > 1 {
+	rows := s.parityRows(now)
+	if f.laneOn {
+		// A lane flow has no second copy to cover a loss, so its reserve starts one row up (the other line has
+		// the room) and still grows with loss through parityRows.
+		rows = min(rows+laneExtraRows, fecMaxRows)
+	}
+	if rows > 1 {
 		s.emitParityRS(f, rows, used, paths, now, writer)
 		f.fecMask, f.fecXor = 0, f.fecXor[:0]
 		delete(s.parityOpen, f)

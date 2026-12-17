@@ -31,6 +31,9 @@ type sendFlow struct {
 	rateBytes int
 	striped   bool // rate says heavy
 	stripeOn  bool // heavy and every path calm: actually striped
+	// fast lane (fastlane.go)
+	laneHeavy bool // rate says heavy enough for the fast lane
+	laneOn    bool // this packet went down the lane alone, with parity as its reserve
 }
 
 // Loss steering: measured loss at or above lossSteerRatio, measured within lossSteerLife
@@ -42,6 +45,8 @@ const (
 )
 
 type SenderStats struct {
+	// Fast lane (fastlane.go): packets sent down the lane alone, and how often the lane moved to another line.
+	LanePackets, LaneSwitches uint64
 	// RFC 8084-inspired aggregate congestion backstop. It reduces redundant wire
 	// traffic after persistent congestion; it does not replace per-path control.
 	CongestionBreakerTrips                                                                   uint64
@@ -119,6 +124,9 @@ type Sender struct {
 	calm              bool
 	grp               groupConfig // named line groups, backbone copies, per-path stripe state (groups.go, stripe.go)
 	lossTiered        bool        // tests only: loss-driven parity/duplication instead of always duplicating
+	laneMbps          float64     // fast lane threshold (fastlane.go); 0 = off
+	lane              *receivePath
+	laneSince         time.Time
 	labMode           bool        // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
 	failoverBeforeLab bool
@@ -779,7 +787,19 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 			return false, now.Add(wait), nil
 		}
 	}
-	if s.pinning && !f.stripeOn {
+	f.laneOn = false
+	if f.laneHeavy && !f.stripeOn {
+		// Fast lane: the whole flow rides the best line alone and the other line holds its reserve.
+		if lane := s.fastLanePath(paths, ready, transit, now); lane != nil {
+			if ready[lane] > timestamp+.000001 {
+				wait := time.Duration((ready[lane] - timestamp) * float64(time.Second))
+				return false, now.Add(max(wait, 100*time.Microsecond)), nil
+			}
+			available = append(available[:0], lane)
+			f.laneOn = true
+		}
+	}
+	if s.pinning && !f.stripeOn && !f.laneOn {
 		chosen, at := s.pinChoose(f, paths, available, ready, timestamp)
 		if chosen == nil {
 			wait := time.Millisecond
@@ -796,7 +816,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		}
 		available = reordered
 	}
-	if !f.stripeOn {
+	if !f.stripeOn && !f.laneOn {
 		var wait time.Duration
 		if available, wait = s.copyGate(available, size, now, timestamp); available == nil {
 			return false, now.Add(wait), nil

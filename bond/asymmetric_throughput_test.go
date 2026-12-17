@@ -36,7 +36,41 @@ var (
 	simWire *[]uint64
 	// simObserve, when set, is called as the measured window runs, to inspect the sender.
 	simObserve func(now time.Time, s *Sender, measured time.Duration)
+	// simNoCaps withholds the per-line rate caps (PathPolicy), as on a live client whose lines have cap_up_mbps
+	// and cap_down_mbps unset: the sender must discover each line's speed itself.
+	simNoCaps bool
+	// simDelayControl and simAssertive turn on the live clients' delay-based rate control (config delay_control,
+	// delay_assertive), which the simulation otherwise leaves off.
+	simDelayControl, simAssertive bool
+	// simQueueMS[i] is line i's buffer in milliseconds of its own rate: a frame that would wait longer than that
+	// behind the line's backlog is dropped (tail drop), as a real modem or satellite terminal does. 0 = unbounded.
+	simQueueMS []int
+	// simLossPct[i] is the chance, in percent, that line i drops a frame at random (radio loss, not queue overflow).
+	simLossPct []float64
+	// simSource, when set, replaces the constant-rate bulk pump: it decides what is sent and sees what is delivered.
+	simSource simTraffic
+	// simFastLane is the fast-lane threshold (Mbit/s) the simulated sender runs with; 0 leaves it off.
+	simFastLane float64
+	// simServer receives the server-side Receiver, so a test can read its counters afterwards.
+	simServer *Receiver
+	simSender *Sender
+	// simMaintenance runs Sender.Maintenance on both ends each tick, as the live client and exits do.
+	simMaintenance bool
 )
+
+// simTraffic is a closed-loop traffic source for the simulation, such as a TCP sender whose window opens and
+// closes with what the bond delivers. The constant-rate pump cannot react to loss or reordering, so it cannot
+// show a transport collapsing on them.
+type simTraffic interface {
+	// Next returns the payload to send now, or nil while the source is waiting (window full, idle). The same
+	// payload is returned until Sent confirms it left.
+	Next(now time.Time) []byte
+	Sent(now time.Time)
+	// Deliver is told of each payload the server's receiver handed on, and when.
+	Deliver(at time.Time, p []byte)
+	// NextEvent is when the source can next act without a delivery (an acknowledgement due, a timeout), or zero.
+	NextEvent() time.Time
+}
 
 type simOutage struct {
 	path                int
@@ -60,6 +94,7 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 	sc, _ := NewCodec(key, session, "server")
 	cr, _ := NewReceiver(cc, 1400)
 	sr, _ := NewReceiver(sc, 1400)
+	simServer = sr
 	cr.probeInterval, sr.probeInterval = 250*time.Millisecond, 250*time.Millisecond
 	maxRate := 0.
 	for _, m := range mbps {
@@ -72,7 +107,20 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		t.Fatal(err)
 	}
 	sender.SetStripeAbove(stripeMbps)
+	sender.SetFastLane(simFastLane)
+	simSender = sender
+	var serverSender *Sender
+	if simMaintenance {
+		// The live sides run Maintenance (repair requests, tail probes, parity flushes); the bare harness does not.
+		if serverSender, err = NewSender(sr, maxRate/4, maxRate*2); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sender.SetStrictDuplication(asymStrict)
+	if simDelayControl {
+		sender.EnableDelayControl(true)
+		sender.SetDelayAssertive(simAssertive)
+	}
 	now := time.Unix(9000, 0)
 	server := netip.MustParseAddrPort("203.0.113.1:4433")
 	src := make([]netip.AddrPort, uplinks)
@@ -104,10 +152,17 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 	}
 	simEpoch := now
 	jitterState := uint64(0x9e3779b97f4a7c15)
+	lossState := uint64(0x2545f4914f6cdd1d)
 	push := func(toServer bool, d Datagram, sentAt time.Time) {
 		i := pathOf(toServer, d)
 		if simBlackholed(i, sentAt.Sub(simEpoch)) {
 			return // the line is down: the frame is lost
+		}
+		if i < len(simLossPct) && simLossPct[i] > 0 {
+			lossState = lossState*6364136223846793005 + 1442695040888963407
+			if float64(lossState>>40)/float64(1<<24)*100 < simLossPct[i] {
+				return // random radio loss
+			}
 		}
 		free := &wireFreeToServer[i]
 		if !toServer {
@@ -122,6 +177,9 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		start := sentAt
 		if free.After(start) {
 			start = *free
+		}
+		if i < len(simQueueMS) && simQueueMS[i] > 0 && start.Sub(sentAt) > time.Duration(simQueueMS[i])*time.Millisecond {
+			return // the line's buffer is full: tail drop
 		}
 		serialize := time.Duration(float64(len(d.Frame)+28) * 8 / (mbps[i] * 1e6) * float64(time.Second))
 		*free = start.Add(serialize)
@@ -163,7 +221,10 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 						}
 						(*simBuckets)[b] += uint64(len(p))
 					}
-					delivered += uint64(len(p))
+					if simSource != nil {
+							simSource.Deliver(it.at, p)
+						}
+						delivered += uint64(len(p))
 					perPath[it.d.Local] += uint64(len(p))
 				}
 				for _, r := range res.Send {
@@ -191,6 +252,10 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		}
 	}
 	tick := func() {
+		if simMaintenance {
+			sender.Maintenance(now, func(d Datagram) error { push(true, d, now); return nil })
+			serverSender.Maintenance(now, func(d Datagram) error { push(false, d, now); return nil })
+		}
 		co, _ := cr.Tick(now)
 		for _, d := range co.Send {
 			push(true, d, now)
@@ -215,8 +280,10 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 	for i, m := range mbps {
 		policies[i] = PathPolicy{Role: Primary, UploadMbps: m, DownloadMbps: m}
 	}
-	if err := cr.SetClientLinkPolicies(policies, now); err != nil {
-		t.Fatal(err)
+	if !simNoCaps {
+		if err := cr.SetClientLinkPolicies(policies, now); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for i := 0; i < 20; i++ {
 		now = now.Add(250 * time.Millisecond)
@@ -241,9 +308,27 @@ func virtualAsymmetricThroughput(t testing.TB, mbps []float64, oneWayDelay []tim
 		if simObserve != nil {
 			simObserve(now, sender, now.Sub(start))
 		}
-		ok, next, err := sender.Bulk(payload, "virtual", now, writer)
+		out := payload
+		if simSource != nil {
+			if out = simSource.Next(now); out == nil {
+				drain(now)
+				wake := nextTick
+				if ev := simSource.NextEvent(); !ev.IsZero() && ev.Before(wake) {
+					wake = ev
+				}
+				if !wake.After(now) {
+					wake = now.Add(10 * time.Microsecond)
+				}
+				now = wake
+				continue
+			}
+		}
+		ok, next, err := sender.Bulk(out, "virtual", now, writer)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if ok && simSource != nil {
+			simSource.Sent(now)
 		}
 		drain(now)
 		if ok {

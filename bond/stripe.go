@@ -18,8 +18,8 @@ const stripeWindow = 500 * time.Millisecond
 func (s *Sender) SetStripeAbove(mbps float64) { s.stripeMbps = mbps }
 
 func (s *Sender) noteFlowRate(f *sendFlow, bytes int, now time.Time) {
-	if s.stripeMbps <= 0 {
-		f.striped, f.stripeOn = false, false
+	if s.stripeMbps <= 0 && s.laneMbps <= 0 {
+		f.striped, f.stripeOn, f.laneHeavy = false, false, false
 		return
 	}
 	if f.rateAt.IsZero() || now.Sub(f.rateAt) > 4*stripeWindow {
@@ -29,10 +29,20 @@ func (s *Sender) noteFlowRate(f *sendFlow, bytes int, now time.Time) {
 	if dt := now.Sub(f.rateAt); dt >= stripeWindow {
 		mbps := float64(f.rateBytes) * 8 / dt.Seconds() / 1e6
 		switch {
+		case s.stripeMbps <= 0:
+			f.striped = false
 		case mbps >= s.stripeMbps:
 			f.striped = true
 		case mbps < s.stripeMbps/2:
 			f.striped = false
+		}
+		switch {
+		case s.laneMbps <= 0:
+			f.laneHeavy = false
+		case mbps >= s.laneMbps:
+			f.laneHeavy = true
+		case mbps < s.laneMbps/2:
+			f.laneHeavy = false
 		}
 		f.rateAt, f.rateBytes = now, 0
 	}
