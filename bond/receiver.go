@@ -1120,10 +1120,14 @@ func (r *Receiver) updateReorderBudget() {
 	}
 	count := 0
 	minimum, maximum, jitter := math.Inf(1), 0., 0.
+	fastRTT, fastJitter := math.Inf(1), 0.
 	for _, p := range r.paths {
 		if p.ready && p.hasRTT {
 			count++
 			minimum = math.Min(minimum, p.rtt)
+			if p.rtt < fastRTT {
+				fastRTT, fastJitter = p.rtt, p.jitter
+			}
 			maximum = math.Max(maximum, p.rtt)
 			jitter = math.Max(jitter, p.jitter)
 		}
@@ -1153,7 +1157,13 @@ func (r *Receiver) updateReorderBudget() {
 	// A hole in a TCP flow is repaired by a resend, which needs a round trip: wait for it
 	// (the slowest ready path's RTT plus jitter) instead of skipping the gap before the repair can
 	// arrive, which TCP reads as loss. UDP keeps its own short timeout, so game traffic is not delayed.
-	if count >= 1 {
+	if count >= 2 {
+		// With two or more lines the repair for a hole comes back over whichever line answers first, so the
+		// round trip that matters is the FAST line's, not the slowest line's. A slow or jittery line must not set
+		// how long the fast line waits: the wait is one fast round trip plus the slow copy's expected skew.
+		repair := 1.25*fastRTT + 4*fastJitter + .005 + (maximum-minimum)/2
+		timeout = math.Max(r.reorderBase.Seconds(), math.Min(tcpHoleCeiling, repair))
+	} else if count >= 1 {
 		timeout = math.Max(timeout, math.Min(tcpHoleCeiling, 1.25*maximum+4*jitter+.005))
 	}
 	r.reorder.config.Timeout = time.Duration(timeout * float64(time.Second))
