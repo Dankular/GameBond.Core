@@ -47,8 +47,10 @@ func TestIndependentOrderingAndImmediateLateFirstArrival(t *testing.T) {
 func TestGapDeadlineCannotBeExtendedAndRepairRequestsAreBounded(t *testing.T) {
 	r := reorderForTest(t, DefaultReorderConfig())
 	now := time.Now()
-	r.Push(1, 1000000000000, []byte("x"), now)
-	r.Push(1, 1000000000001, []byte("y"), now.Add(25*time.Millisecond))
+	// A real flow start, then a hole too big to chase (a first packet this far ahead would just rebase the flow).
+	r.Push(1, 0, []byte("w"), now)
+	r.Push(1, 1000000, []byte("x"), now)
+	r.Push(1, 1000001, []byte("y"), now.Add(25*time.Millisecond))
 	if len(r.Missing(now.Add(20*time.Millisecond), 15*time.Millisecond, 4, nil)) != 4 {
 		t.Fatal("missing range unbounded or absent")
 	}
@@ -97,8 +99,16 @@ func TestSequenceMaxDoesNotWrapOrIterateMissingRange(t *testing.T) {
 	if len(r.Push(1, math.MaxUint64-1, []byte("late"), now)) != 1 {
 		t.Fatal("late arrival suppressed")
 	}
-	if r.Stats().Skipped != math.MaxUint64 {
-		t.Fatal("gap accounting overflow")
+	if r.Stats().Skipped != 0 {
+		t.Fatal("a flow that starts at the end of the sequence space has no hole behind it", r.Stats())
+	}
+}
+func TestGapAccountingClampsAtMax(t *testing.T) {
+	r := reorderForTest(t, DefaultReorderConfig())
+	r.stats.Skipped = math.MaxUint64 - 5
+	r.gap(&orderedFlow{}, 10, []byte("x"))
+	if r.stats.Skipped != math.MaxUint64 {
+		t.Fatal("gap accounting overflow", r.stats.Skipped)
 	}
 }
 func BenchmarkOrderedReceive(b *testing.B) {

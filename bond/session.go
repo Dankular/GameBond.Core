@@ -286,5 +286,5 @@ func (s *Session) Pump(now time.Time, writer DatagramWriter, inject func([]byte)
 	return due, nil
 }
 func (s *Session) Stats(now time.Time) map[string]any {
-	return map[string]any{"backend": "native_go", "packets": s.stats, "transport": map[string]any{"receive": s.Receiver.Stats(), "send": s.Sender.Stats(), "paths": s.Sender.Paths(now), "reorder": s.Receiver.ReorderStats()}, "queues": map[string]any{"transmit": s.Transmit.Stats(), "inject": s.Inject.Stats()}, "qos": s.qos.Stats(now), "profile_cache_entries": len(s.classifier.flows), "fragment_cache_entries": len(s.classifier.fragments)}
+	return map[string]any{"backend": "native_go", "packets": s.stats, "transport": map[string]any{"receive": s.Receiver.Stats(), "send": s.Sender.Stats(), "paths": s.Sender.Paths(now), "reorder": s.Receiver.ReorderStats(), "reorder_rebased_flows": s.Receiver.ReorderRebasedFlows()}, "queues": map[string]any{"transmit": s.Transmit.Stats(), "inject": s.Inject.Stats()}, "qos": s.qos.Stats(now), "profile_cache_entries": len(s.classifier.flows), "fragment_cache_entries": len(s.classifier.fragments)}
 }

@@ -20,6 +20,7 @@ type heldPacket struct {
 	payload []byte
 	at      time.Time
 }
+
 // holeRange is a run of numbers skipped on first arrival: not held, but still asked for
 // from the peer's repair cache if neither copy turns up.
 type holeRange struct {
@@ -73,16 +74,25 @@ func (f *orderedFlow) compactHoles() {
 	f.holes = kept
 }
 
+// freshStartSlack is how far ahead of sequence 0 the first packet of a new flow may be before the receiver treats
+// the flow as returning mid-sequence (see orderedFlow.fresh) instead of waiting for the numbers before it.
+const freshStartSlack = 64
+
 type orderedFlow struct {
 	holes        []holeRange
 	id, expected uint64
 	exhausted    bool
-	seen         ReplayWindow
-	last         time.Time
-	deadline     time.Time
-	pending      map[uint64]heldPacket
-	numbers      sequenceHeap
-	lru          *list.Element
+	// fresh is true until the first packet of the flow is accepted. A flow this receiver has just created (new,
+	// or evicted for capacity or idle and now back) joins the sender's sequence wherever it is: the numbers
+	// before the first packet seen were never this flow's to wait for.
+	fresh    bool
+	open     *list.Element // position on Reorder.open while the flow has a hole or a held packet
+	seen     ReplayWindow
+	last     time.Time
+	deadline time.Time
+	pending  map[uint64]heldPacket
+	numbers  sequenceHeap
+	lru      *list.Element
 }
 type ReorderConfig struct {
 	MaxFlows, MaxPackets, MaxBytes int
@@ -103,8 +113,19 @@ type ReorderConfig struct {
 	FirstArrivalTCP bool
 }
 
+// defaultMaxFlows is how many flows a receiver keeps ordering state for. The table was 1024 and live it was always
+// full: every flow that fell out and came back was recreated from nothing (see orderedFlow.fresh). A flow's state is
+// a few hundred bytes plus 1 KiB of duplicate window once it carries traffic; only flows with a hole or a held packet
+// cost any time (see Reorder.open), so a large table is cheap to keep.
+const defaultMaxFlows = 32768
+
+// snapshotIdleFlows is how many of the most recently used flows without a hole or held packet a recovery snapshot
+// carries. Every flow with something outstanding is always included. A flow left out comes back as a new flow, which
+// the fresh-flow rule makes harmless, so the snapshot stays small however large the table is.
+const snapshotIdleFlows = 2048
+
 func DefaultReorderConfig() ReorderConfig {
-	return ReorderConfig{1024, 2048, 4 * 1024 * 1024, 30 * time.Millisecond, 120 * time.Second, true, 0, true, true}
+	return ReorderConfig{defaultMaxFlows, 2048, 4 * 1024 * 1024, 30 * time.Millisecond, 120 * time.Second, true, 0, true, true}
 }
 
 type ReorderStats struct {
@@ -124,11 +145,39 @@ type ReorderStats struct {
 // Reorder owns independent flow sequences. The server actor serializes calls.
 // Only buffered payloads are copied; delivered payloads retain caller ownership.
 type Reorder struct {
-	config  ReorderConfig
-	flows   map[uint64]*orderedFlow
-	lru     list.List
+	config ReorderConfig
+	flows  map[uint64]*orderedFlow
+	lru    list.List
+	// open holds the flows that have a hole or a held packet, in the order they became so. Everything that runs
+	// on the receive loop (deadlines, repair requests, capacity pressure) walks this list, never the whole table.
+	open    list.List
 	nextDue time.Time
 	stats   ReorderStats
+	// rebased counts flows that returned mid-sequence and were started at their first packet instead of being
+	// charged a phantom hole. Kept out of ReorderStats on purpose: that struct is part of the peer-to-peer
+	// recovery snapshot, and this is a local diagnostic.
+	rebased uint64
+}
+
+// RebasedFlows is how many returning flows were started at their first packet (see orderedFlow.fresh).
+func (r *Reorder) RebasedFlows() uint64 { return r.rebased }
+
+// markOpen puts f on the open list. Call it wherever a flow gains a hole or a held packet.
+func (r *Reorder) markOpen(f *orderedFlow) {
+	if f.open == nil {
+		f.open = r.open.PushBack(f)
+	}
+}
+
+// idle reports whether f has nothing outstanding.
+func (f *orderedFlow) idle() bool { return len(f.numbers) == 0 && len(f.holes) == 0 }
+
+// closeIfIdle takes f off the open list once nothing is outstanding on it.
+func (r *Reorder) closeIfIdle(f *orderedFlow) {
+	if f.open != nil && f.idle() {
+		r.open.Remove(f.open)
+		f.open = nil
+	}
 }
 
 func NewReorder(config ReorderConfig) (*Reorder, error) {
@@ -166,6 +215,10 @@ func (r *Reorder) remove(f *orderedFlow, expired bool) {
 	}
 	delete(r.flows, f.id)
 	r.lru.Remove(f.lru)
+	if f.open != nil {
+		r.open.Remove(f.open)
+		f.open = nil
+	}
 }
 func (r *Reorder) expire(now time.Time) {
 	for r.lru.Len() > 0 {
@@ -251,13 +304,18 @@ func (r *Reorder) due(now time.Time, out *[][]byte) {
 		return
 	}
 	r.nextDue = time.Time{}
-	for _, f := range r.flows {
+	// Only open flows can have a deadline (a deadline needs a held packet), so the walk is as long as the
+	// outstanding work, not the table.
+	for e := r.open.Front(); e != nil; {
+		f := e.Value.(*orderedFlow)
+		next := e.Next()
 		for !f.deadline.IsZero() && !now.Before(f.deadline) {
 			r.flush(f, out, false)
 		}
 		if !f.deadline.IsZero() && (r.nextDue.IsZero() || f.deadline.Before(r.nextDue)) {
 			r.nextDue = f.deadline
 		}
+		e = next
 	}
 }
 func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byte {
@@ -267,7 +325,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 		if len(r.flows) >= r.config.MaxFlows {
 			r.remove(r.lru.Front().Value.(*orderedFlow), false)
 		}
-		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}}
+		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}, fresh: true}
 		f.lru = r.lru.PushBack(f)
 		r.flows[id] = f
 	}
@@ -278,6 +336,18 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 		r.stats.Duplicates++
 		r.due(now, &out)
 		return out
+	}
+	if f.fresh {
+		// Without this a flow that comes back at sequence N invents a hole of N packets: the packet (and, for
+		// anything that is not IPv4 TCP/UDP, every one behind it) waits out the reorder timeout, and N is
+		// counted as skipped and lost though nothing was ever missing.
+		f.fresh = false
+		// A few packets of reordering at the start of a genuinely new flow are still waited for (the other
+		// path's copy of packet 0 is usually just behind); only a start far beyond that is a flow returning.
+		if number > f.expected+freshStartSlack && !f.exhausted {
+			f.expected = number
+			r.rebased++
+		}
 	}
 	if f.exhausted || number < f.expected {
 		if r.config.AllowLate {
@@ -304,6 +374,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 		}
 		if number > f.expected && number-f.expected <= maxHoleSpan {
 			f.addHole(holeRange{f.expected, number, now, append([]byte(nil), payload[:min(len(payload), holeProbeBytes)]...)})
+			r.markOpen(f)
 		}
 		r.gap(f, number, payload)
 		r.advance(f, number)
@@ -313,7 +384,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 	} else {
 		for r.stats.BufferedPackets >= r.config.MaxPackets || r.stats.BufferedBytes+len(payload) > r.config.MaxBytes {
 			var oldest *orderedFlow
-			for e := r.lru.Front(); e != nil; e = e.Next() {
+			for e := r.open.Front(); e != nil; e = e.Next() {
 				candidate := e.Value.(*orderedFlow)
 				if !candidate.deadline.IsZero() && (oldest == nil || candidate.deadline.Before(oldest.deadline)) {
 					oldest = candidate
@@ -339,6 +410,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 		} else {
 			f.pending[number] = heldPacket{append([]byte(nil), payload...), now}
 			heap.Push(&f.numbers, number)
+			r.markOpen(f)
 			r.stats.BufferedPackets++
 			r.stats.BufferedBytes += len(payload)
 			if r.stats.BufferedPackets > r.stats.PeakPackets {
@@ -367,8 +439,12 @@ func (r *Reorder) Missing(now time.Time, delay time.Duration, limit int, predica
 	if limit <= 0 {
 		return out
 	}
-	for e := r.lru.Front(); e != nil && len(out) < limit; e = e.Next() {
+	// Walk the open flows only: a flow with no hole and no held packet has nothing to ask for. Idle ones leave
+	// the list as they are met (holes expire after holeLife, held packets are released or dropped).
+	for e := r.open.Front(); e != nil && len(out) < limit; {
 		f := e.Value.(*orderedFlow)
+		next := e.Next()
+		e = next
 		kept := f.holes[:0]
 		for _, h := range f.holes {
 			if now.Sub(h.at) > holeLife {
@@ -385,6 +461,10 @@ func (r *Reorder) Missing(now time.Time, delay time.Duration, limit int, predica
 			}
 		}
 		f.holes = kept
+		if f.idle() {
+			r.closeIfIdle(f)
+			continue
+		}
 		if len(f.numbers) == 0 || now.Before(f.deadline.Add(delay-r.config.Timeout)) || (predicate != nil && !predicate(f.pending[f.numbers[0]].payload)) {
 			continue
 		}

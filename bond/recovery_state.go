@@ -90,9 +90,19 @@ type ReorderState struct {
 // SnapshotState returns a deep copy in deterministic flow and packet order.
 func (r *Reorder) SnapshotState() ReorderState {
 	state := ReorderState{Version: recoveryStateVersion, Config: r.config, Stats: r.stats}
-	state.Flows = make([]ReorderFlowState, 0, len(r.flows))
+	state.Flows = make([]ReorderFlowState, 0, min(len(r.flows), snapshotIdleFlows+r.open.Len()))
+	// Every flow with a hole or held packet is saved; of the rest only the most recently used, so the snapshot does
+	// not grow with the table. A flow left out returns as a new flow (orderedFlow.fresh), which loses nothing.
+	skipIdle := len(r.flows) - r.open.Len() - snapshotIdleFlows
+	seenIdle := 0
 	for e := r.lru.Front(); e != nil; e = e.Next() {
 		f := e.Value.(*orderedFlow)
+		if f.open == nil {
+			seenIdle++
+			if seenIdle <= skipIdle {
+				continue
+			}
+		}
 		flow := ReorderFlowState{
 			ID: f.id, Expected: f.expected, Exhausted: f.exhausted,
 			Seen: f.seen.SnapshotState(), Last: f.last, Deadline: f.deadline,
@@ -186,11 +196,15 @@ func (r *Reorder) RestoreState(state ReorderState) error {
 	// and recalculate the next timer from the saved deadlines.
 	r.flows = flows
 	r.lru.Init()
+	r.open.Init()
 	r.nextDue = time.Time{}
 	r.stats = state.Stats
 	for _, saved := range state.Flows {
 		flow := flows[saved.ID]
 		flow.lru = r.lru.PushBack(flow)
+		if !flow.idle() {
+			r.markOpen(flow)
+		}
 		if !flow.deadline.IsZero() && (r.nextDue.IsZero() || flow.deadline.Before(r.nextDue)) {
 			r.nextDue = flow.deadline
 		}

@@ -308,6 +308,9 @@ func (r *Receiver) seconds(now time.Time) float64 {
 }
 func (r *Receiver) Stats() ReceiverStats       { return r.stats }
 func (r *Receiver) ReorderStats() ReorderStats { return r.reorder.Stats() }
+
+// ReorderRebasedFlows is how many returning flows the reorder buffer started at their first packet.
+func (r *Receiver) ReorderRebasedFlows() uint64 { return r.reorder.RebasedFlows() }
 func (r *Receiver) ReadyPaths(now time.Time) int {
 	n := 0
 	for _, p := range r.paths {
