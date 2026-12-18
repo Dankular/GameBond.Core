@@ -47,6 +47,10 @@ type SessionOptions struct {
 	// LabMode disables adaptive loss protection and reorder smoothing so
 	// virtual-link impairments remain visible to the application.
 	LabMode bool
+
+	// StrictDuplication holds a duplicated bulk packet until its second copy fits on another line, so no packet leaves on a
+	// single line (a lone copy on the slower line arrives late and reads as loss to TCP). Off by default.
+	StrictDuplication bool
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -117,6 +121,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.SetFlowPinning(options.FlowPinning)
 	sender.SetStripeAbove(options.StripeAbove)
 	sender.SetFastLane(options.FastLaneAbove)
+	sender.SetStrictDuplication(options.StrictDuplication)
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)
