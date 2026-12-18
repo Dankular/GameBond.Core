@@ -62,6 +62,8 @@ type ReceiverStats struct {
 	// frames is not mistaken for corruption.
 	Oversize, OversizeLargest    uint64
 	PeerRestarts, PathMigrations uint64
+	// StalePathsPruned counts server paths dropped after a long silence (a client NAT rebind leaves the old port behind).
+	StalePathsPruned uint64
 	// GapFeedback counts feedback frames sent at once because a frame arrived ahead of a missing one.
 	GapFeedback uint64
 	// Data frames (replicated game traffic) are delivered at first arrival, so a
@@ -945,6 +947,7 @@ func (r *Receiver) silenceLimit(p *receivePath, now time.Time) time.Duration {
 
 func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
 	r.tuneReorder(now)
+	r.pruneStalePaths(now)
 	out := ReceiveResult{Deliver: r.reorder.Poll(now)}
 	if err := r.resolveCopies(now, &out); err != nil {
 		return out, err
@@ -1354,4 +1357,34 @@ func (r *Receiver) tuneReorder(now time.Time) {
 	r.stats.ReorderScale = r.reorderScale
 	r.stats.ReorderScaleUDP = r.udpScale
 	r.updateReorderBudget()
+}
+
+// stalePathAfter is how long a server path may stay silent before it is forgotten. A client whose NAT
+// mapping changes arrives from a new port and the old path never speaks again; without this it stays
+// "ready", keeps receiving copies and counts as a path. A line that really comes back simply handshakes
+// again.
+const stalePathAfter = 2 * time.Minute
+
+// pruneStalePaths drops silent server paths, but only while some other path is alive, so a full outage
+// never empties the table.
+func (r *Receiver) pruneStalePaths(now time.Time) {
+	if r.role != "server" || len(r.paths) < 2 {
+		return
+	}
+	alive := false
+	for _, p := range r.paths {
+		if p.ready && now.Sub(p.last) < 3*time.Second {
+			alive = true
+			break
+		}
+	}
+	if !alive {
+		return
+	}
+	for k, p := range r.paths {
+		if !p.last.IsZero() && now.Sub(p.last) > stalePathAfter {
+			delete(r.paths, k)
+			r.stats.StalePathsPruned++
+		}
+	}
 }
