@@ -24,7 +24,7 @@ func (r *Receiver) freshPath(local int, endpoint netip.AddrPort, now time.Time) 
 	if _, err := rand.Read(epoch[:]); err != nil {
 		return nil, err
 	}
-	p := &receivePath{local: local, endpoint: endpoint, txEpoch: binary.BigEndian.Uint64(epoch[:]), last: now, ecnLocal: r.ecnLocal[local]}
+	p := &receivePath{local: local, endpoint: endpoint, txEpoch: uint64(binary.BigEndian.Uint32(epoch[:4])), last: now, ecnLocal: r.ecnLocal[local]}
 	p.budget, _ = NewBudget(r.initialRate, r.maxRate)
 	p.budget.UseLiveLimits()
 	p.budget.delayControl = r.delayControl

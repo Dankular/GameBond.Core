@@ -44,6 +44,10 @@ const (
 	Supervision               byte = 23 // either way: this side's view of its own paths (IEC 62439-3 supervision)
 	GatewayProvisioningUpdate byte = 24 // server -> client: versioned topology assignment
 	ExitLoad                  byte = 25 // server -> client: the exit host's load report (opaque JSON, see load.go)
+	// StripedShort is Striped with a 16-byte body header: flow(8) epoch(4) number(4). Sent only to a peer that
+	// advertised support, only while the flow number and path epoch fit 32 bits; receivers rebuild a Striped frame.
+	StripedShort byte = 26
+	maxKind           = StripedShort
 )
 
 var (
@@ -111,7 +115,7 @@ func (c *Codec) derive(prefix [16]byte, role string) (cipher.AEAD, error) {
 }
 
 func (c *Codec) Encode(kind byte, payload []byte) ([]byte, error) {
-	if kind < Data || kind > ExitLoad || len(payload)+Overhead > 65507 {
+	if kind < Data || kind > maxKind || len(payload)+Overhead > 65507 {
 		return nil, ErrFrame
 	}
 	var sequence uint64
@@ -140,7 +144,7 @@ func (c *Codec) Encode(kind byte, payload []byte) ([]byte, error) {
 func (c *Codec) Decode(frame []byte) (Packet, error) {
 	var result Packet
 	if len(frame) < Overhead || len(frame) > 65507 || string(frame[:4]) != "GB03" ||
-		subtle.ConstantTimeCompare(frame[4:20], c.Session[:]) != 1 || frame[36] < Data || frame[36] > ExitLoad {
+		subtle.ConstantTimeCompare(frame[4:20], c.Session[:]) != 1 || frame[36] < Data || frame[36] > maxKind {
 		return result, ErrFrame
 	}
 	copy(result.Header.Session[:], frame[4:20])

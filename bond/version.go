@@ -28,7 +28,7 @@ func (r *Receiver) PeerState() string { return r.peerState }
 // VersionReq string, so old peers simply ignore the extension instead of
 // encountering a new frame kind.
 func (r *Receiver) versionRequest(p *receivePath) []byte {
-	version := r.version
+	version := r.versionField()
 	if p != nil && p.ecnLocal {
 		const suffix = "|ecn=1"
 		if len(version)+len(suffix) > 64 {
@@ -39,9 +39,33 @@ func (r *Receiver) versionRequest(p *receivePath) []byte {
 	return []byte(version)
 }
 
-func parseVersionRequest(payload []byte) (string, bool) {
+func parseVersionRequest(payload []byte) (string, bool, bool) {
 	version, extension, found := strings.Cut(string(payload), "|")
-	return version, found && extension == "ecn=1"
+	version, short := stripShort(version)
+	return version, found && extension == "ecn=1", short
+}
+
+// shortMarker follows the build id in the version field when this side supports the 16-byte striped header. It
+// sits in the version field, not the extension slot, so an older peer's ECN parsing is untouched (it shows the
+// marker as part of the build id and nothing more).
+const shortMarker = ";s16"
+
+func (r *Receiver) versionField() string {
+	version := r.version
+	if r.shortStriped {
+		if len(version)+len(shortMarker) > 64-len("||ecn=1") {
+			version = version[:64-len("||ecn=1")-len(shortMarker)]
+		}
+		version += shortMarker
+	}
+	return version
+}
+
+func stripShort(version string) (string, bool) {
+	if strings.HasSuffix(version, shortMarker) {
+		return strings.TrimSuffix(version, shortMarker), true
+	}
+	return version, false
 }
 
 func (r *Receiver) versionInfo(p *receivePath) []byte {
@@ -50,7 +74,7 @@ func (r *Receiver) versionInfo(p *receivePath) []byte {
 		state = r.stateFn()
 	}
 	if p != nil && p.ecnLocal && p.ecnPeer {
-		version := r.version
+		version := r.versionField()
 		const suffixLength = len("||ecn=1")
 		if len(version)+suffixLength > 64 {
 			version = version[:64-suffixLength]
@@ -61,17 +85,17 @@ func (r *Receiver) versionInfo(p *receivePath) []byte {
 		}
 		return []byte(version + "|" + state + "|ecn=1")
 	}
-	info := strings.Join([]string{r.version, state}, "|")
+	info := strings.Join([]string{r.versionField(), state}, "|")
 	if len(info) > 64 {
 		info = info[:64]
 	}
 	return []byte(info)
 }
 
-func parseVersionInfo(payload []byte) (version, state string, ecn bool) {
+func parseVersionInfo(payload []byte) (version, state string, ecn, short bool) {
 	parts := strings.SplitN(string(payload), "|", 3)
 	if len(parts) > 0 {
-		version = parts[0]
+		version, short = stripShort(parts[0])
 	}
 	if len(parts) > 1 {
 		state = parts[1]

@@ -323,12 +323,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].score < candidates[j].score })
 		priorOrigin := cached.origin // the path that carried (and lost) this packet last
 		target := candidates[0].p
-		body := make([]byte, 24+len(cached.payload))
-		binary.BigEndian.PutUint64(body, key.Flow)
-		binary.BigEndian.PutUint64(body[8:], key.Number)
-		binary.BigEndian.PutUint64(body[16:], target.txEpoch)
-		copy(body[24:], cached.payload)
-		frame, err := s.r.codec.Encode(Striped, body)
+		frame, _, err := s.stripedFrame(target, key.Flow, key.Number, cached.payload, nil)
 		if err != nil {
 			return err
 		}
@@ -363,12 +358,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 			}
 		}
 		if second != nil && s.takeRepairToken(now) {
-			body2 := make([]byte, 24+len(cached.payload))
-			binary.BigEndian.PutUint64(body2, key.Flow)
-			binary.BigEndian.PutUint64(body2[8:], key.Number)
-			binary.BigEndian.PutUint64(body2[16:], second.txEpoch)
-			copy(body2[24:], cached.payload)
-			if frame2, err := s.r.codec.Encode(Striped, body2); err != nil {
+			if frame2, _, err := s.stripedFrame(second, key.Flow, key.Number, cached.payload, nil); err != nil {
 				return err
 			} else if s.written(Datagram{Endpoint: second.endpoint, Frame: frame2, Local: second.local, TrafficClass: outerTrafficClassForPath(cached.payload, second)}, second, now, writer) {
 				sequence2 := binary.BigEndian.Uint64(frame2[37:])
@@ -386,12 +376,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		}
 		if s.repairFastDup && s.takeRepairToken(now) {
 			// A second resend on the same line: one lost resend would otherwise cost the hold another round trip.
-			body3 := make([]byte, 24+len(cached.payload))
-			binary.BigEndian.PutUint64(body3, key.Flow)
-			binary.BigEndian.PutUint64(body3[8:], key.Number)
-			binary.BigEndian.PutUint64(body3[16:], target.txEpoch)
-			copy(body3[24:], cached.payload)
-			if frame3, err := s.r.codec.Encode(Striped, body3); err != nil {
+			if frame3, _, err := s.stripedFrame(target, key.Flow, key.Number, cached.payload, nil); err != nil {
 				return err
 			} else if s.written(Datagram{Endpoint: target.endpoint, Frame: frame3, Local: target.local, TrafficClass: outerTrafficClassForPath(cached.payload, target)}, target, now, writer) {
 				sequence3 := binary.BigEndian.Uint64(frame3[37:])

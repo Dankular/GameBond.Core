@@ -60,6 +60,8 @@ type SessionOptions struct {
 	PolicySeed float64
 	// RepairFastDup sends each repair request and resend twice (see Sender.SetRepairFastDup).
 	RepairFastDup bool
+	// ShortStriped advertises the 16-byte striped header; it is used once the peer advertises it too (receivers always accept it).
+	ShortStriped bool
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -141,6 +143,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	}
 	r.SetEvidenceHold(options.EvidenceHold)
 	r.SetPolicySeed(options.PolicySeed)
+	r.SetShortStriped(options.ShortStriped)
 	sender.EnableDelayControl(options.DelayControl)
 	sender.SetDelayAssertive(options.DelayAssertive)
 	classifier, err := NewClassifier(options.Policies, options.GamePorts, options.QoS)

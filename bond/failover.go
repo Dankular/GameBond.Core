@@ -140,12 +140,7 @@ func (s *Sender) failoverStep(now time.Time, writer DatagramWriter) error {
 			}
 			break
 		}
-		body := make([]byte, 24+len(cached.payload))
-		binary.BigEndian.PutUint64(body, item.key.Flow)
-		binary.BigEndian.PutUint64(body[8:], item.key.Number)
-		binary.BigEndian.PutUint64(body[16:], target.txEpoch)
-		copy(body[24:], cached.payload)
-		frame, err := s.r.codec.Encode(Striped, body)
+		frame, _, err := s.stripedFrame(target, item.key.Flow, item.key.Number, cached.payload, nil)
 		if err != nil {
 			return err
 		}

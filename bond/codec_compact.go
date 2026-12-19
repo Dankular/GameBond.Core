@@ -43,7 +43,7 @@ func Compact(frame []byte) []byte {
 // authenticated; the rebuilt frame still has to authenticate in Decode, so a handle collision or a forged handle costs
 // a failed open and never a wrong accept.
 func (c *Codec) Expand(frame []byte) ([]byte, error) {
-	if !IsCompact(frame) || len(frame) > 65507 || frame[1] < Data || frame[1] > ExitLoad {
+	if !IsCompact(frame) || len(frame) > 65507 || frame[1] < Data || frame[1] > maxKind {
 		return nil, ErrFrame
 	}
 	c.rxMutex.Lock()
