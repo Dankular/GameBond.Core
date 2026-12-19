@@ -125,7 +125,11 @@ const defaultMaxFlows = 32768
 const snapshotIdleFlows = 2048
 
 func DefaultReorderConfig() ReorderConfig {
-	return ReorderConfig{defaultMaxFlows, 2048, 4 * 1024 * 1024, 30 * time.Millisecond, 120 * time.Second, true, 0, true, true}
+	c := ReorderConfig{defaultMaxFlows, 2048, 4 * 1024 * 1024, 30 * time.Millisecond, 120 * time.Second, true, 0, true, true}
+	if DebugTCPHold > 0 {
+		c.FirstArrivalTCP = false // TEMPORARY experiment
+	}
+	return c
 }
 
 type ReorderStats struct {
@@ -354,6 +358,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 			out = append(out, payload)
 			r.stats.Delivered++
 			r.stats.Late++
+			DebugLateDist(f.expected - number)
 			switch ipProto(payload) {
 			case 6:
 				r.stats.LateTCP++

@@ -1168,6 +1168,15 @@ func (r *Receiver) updateReorderBudget() {
 	}
 	r.reorder.config.Timeout = time.Duration(timeout * float64(time.Second))
 	r.reorder.config.UDPTimeout = time.Duration(udp * float64(time.Second))
+	if DebugTCPHold > 0 { // TEMPORARY experiment
+		r.reorder.config.Timeout = DebugTCPHold
+	}
+	if DebugTCPAuto && count >= 2 && r.skewSamples >= 200 { // TEMPORARY experiment
+		hold := math.Min(tcpHoleCeiling, 1.25*r.skewPeakMS/1000+4*jitter+.002)
+		r.reorder.config.Timeout = time.Duration(hold * float64(time.Second))
+		r.reorder.config.FirstArrivalTCP = false
+		DebugLastHoldMS.Store(uint64(hold * 1e6))
+	}
 }
 
 // tcpHoleCeiling bounds how long a TCP hole may hold a flow while its repair is on the way.
