@@ -52,6 +52,18 @@ const growthLossCeiling = .05
 const assertiveDelayFloor = .050
 const delayPersistence = .1 // require a standing queue for a fixed time, not a fixed ACK count
 
+// A path whose smoothed RTT is more than bloatedQueue (and three queue thresholds) above its base RTT is buried in
+// queue; it stays "bloated" for bloatedHold after the last such measurement, which is also how long redundancy copies
+// stay off it before it is probed again.
+const (
+	bloatedQueue = .08
+	bloatedHold  = 1.0
+)
+
+// Bloated reports whether this path has a standing queue so deep that a redundancy copy sent into it would arrive
+// far too late to protect anything, while adding to the queue that is delaying everything else on the line.
+func (b *Budget) Bloated(now float64) bool { return b.bloatUntil > now }
+
 // BaseRTTWindow is the seconds per bucket of the decaying delay baseline.
 const BaseRTTWindow = 10.0
 
@@ -96,6 +108,8 @@ type Budget struct {
 	congestionEpochs, delaySamples, startupIncreases                            uint64
 	delayBackoffs                                                               uint64
 	delayAboveSince                                                             float64
+	// bloatUntil is when the path stops counting as bloated: set while its smoothed RTT sits far above its base RTT.
+	bloatUntil float64
 	delayAbove                                                                  bool
 	delayControl                                                                bool
 	// delayAssertive also cuts the rate on a modest standing queue while the
@@ -556,6 +570,12 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 		// standing-queue threshold across paths; otherwise long-RTT flows sharing
 		// one bottleneck are allowed a larger queue and can starve short-RTT flows.
 		queueThreshold = math.Max(queueThreshold, base*.5)
+	}
+	// A standing queue this deep is evidence in itself, whatever fraction of the configured rate is in use: the
+	// configured rate is a ceiling, not a measurement, and redundancy copies bypass the pacer, so a line can be
+	// buried in its own copies while looking "app-limited". Redundancy copies keep off such a line (see Bloated).
+	if b.srtt-base > math.Max(bloatedQueue, 3*queueThreshold) {
+		b.bloatUntil = now + bloatedHold
 	}
 	if busy && math.Max(0, b.srtt-base) > queueThreshold {
 		if !b.delayAbove {

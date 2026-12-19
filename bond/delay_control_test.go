@@ -119,3 +119,50 @@ func TestAssertiveDelayControlRecovers(t *testing.T) {
 		t.Fatalf("rate only recovered to %.1f Mbps within 15 s of the queue clearing", b.rate/125000)
 	}
 }
+
+// A line buried in its own redundancy copies looks app-limited (copies bypass the pacer, so the paced rate in use
+// is far below the configured ceiling) yet carries a deep standing queue. It must be flagged bloated so copies stay
+// off it, and the flag must lapse once the queue is gone.
+func TestStandingQueueFlagsPathBloatedEvenWhenAppLimited(t *testing.T) {
+	b, _ := NewBudget(100, 100) // ceiling far above what is sent
+	var delivered uint64
+	now := 0.0
+	step := func(rtt float64, n int) {
+		for i := 0; i < n; i++ {
+			seq := uint64(int(delivered)/1400 + 1)
+			now += .02
+			b.Sent(seq, 1400, now)
+			delivered += 1400
+			b.Acknowledge(seq, delivered, now+rtt, 0)
+		}
+	}
+	step(.040, 200) // establish a 40 ms base
+	if b.Bloated(now) {
+		t.Fatal("a clean path must not be flagged bloated")
+	}
+	step(.200, 400) // 160 ms standing queue appears; traffic is still ~1% of the ceiling
+	if !b.appLimited {
+		t.Fatalf("test premise: the path should look app-limited, stats %v", b.Stats())
+	}
+	if !b.Bloated(now) {
+		t.Fatalf("a 160 ms standing queue was not flagged bloated: srtt %.3f", b.srtt)
+	}
+	if b.Bloated(now + bloatedHold + .5) {
+		t.Fatal("the flag must lapse when the queue is not re-measured, so copies probe the path again")
+	}
+}
+
+func TestSteadyHighRTTIsNotBloat(t *testing.T) {
+	b, _ := NewBudget(100, 100)
+	var delivered uint64
+	now := 0.0
+	for seq := uint64(1); seq <= 600; seq++ { // a long, steady 150 ms path has no queue
+		now += .02
+		b.Sent(seq, 1400, now)
+		delivered += 1400
+		b.Acknowledge(seq, delivered, now+.15, 0)
+	}
+	if b.Bloated(now) {
+		t.Fatal("propagation delay alone must not count as a standing queue")
+	}
+}

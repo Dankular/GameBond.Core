@@ -58,6 +58,9 @@ type SenderStats struct {
 	// gets ErrFrame, so these counters are the only trace of a limit that is smaller than the traffic.
 	RefusedOversize, RefusedOversizeLargest, DatagramLimit                                                                                                                                                                                                                                                                                                                                                                                                                                          uint64
 	PayloadPackets, PayloadBytes, Copies, StripedPackets, PriorityCopies, TCPControlPackets, WireLimited, SocketErrors, RepairCopies, RepairRequests, RepairUnavailableSent, RepairExhausted, RepairNANotCached, RepairNAAged, RepairNAAttempts, RepairThrottled, MTUNoFit, FailoverSuspected, FailoverRecovered, FailoverReplayed, FailoverReplayDropped, LossSteered, BulkDuplicates, BulkDupSkipped, ParitySent, FlowsPinned, FastReroutes, PinSpills, HeavyStriped, BackboneCopies, StripePaths uint64
+	// Why Bulk declined to send the packet at the head of the queue (each decline holds every flow behind it until the
+	// returned wake time). WaitUS sums the wake delays the sender asked for, so WaitUS/count is the mean hold.
+	BulkHoldNoEligible, BulkHoldMTU, BulkHoldNoPathReady, BulkHoldNoPathReadyUS, BulkHoldStripe, BulkHoldLane, BulkHoldPin, BulkHoldPinUS, BulkHoldCopyGate, BulkHoldWrite uint64
 	// Selective-acknowledgement loss handling: frames seen lost on a path, answered by an
 	// immediate resend, held back because a sibling copy may still arrive, or not
 	// recoverable (no cached payload: UDP, or too old).
@@ -633,6 +636,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 	}
 	paths := s.eligibleFor(ClassBulk, now, true)
 	if len(paths) == 0 {
+		s.stats.BulkHoldNoEligible++
 		return false, now.Add(5 * time.Millisecond), nil
 	}
 	timestamp := s.r.seconds(now)
@@ -679,6 +683,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 	}
 	paths = s.fitPaths(paths, size)
 	if len(paths) == 0 {
+		s.stats.BulkHoldMTU++
 		return false, now.Add(time.Second), nil
 	}
 	// Protection needs wire room on a capped line: a parity row or a copy that the strict pacer
@@ -754,7 +759,10 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 				s.waiters = append(s.waiters, p.budget)
 			}
 		}
-		return false, now.Add(time.Duration(math.Max(0, earliest-timestamp) * float64(time.Second))), nil
+		hold := time.Duration(math.Max(0, earliest-timestamp) * float64(time.Second))
+		s.stats.BulkHoldNoPathReady++
+		s.stats.BulkHoldNoPathReadyUS += uint64(hold / time.Microsecond)
+		return false, now.Add(hold), nil
 	}
 	minimum := math.Inf(1)
 	for _, p := range available {
@@ -786,6 +794,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		// Striped: only the calm stripe set carries it, weighted by capacity and ramp.
 		var wait time.Duration
 		if available, wait = s.stripeAvailable(f, available, paths, ready, now, timestamp); available == nil {
+			s.stats.BulkHoldStripe++
 			return false, now.Add(wait), nil
 		}
 	}
@@ -794,6 +803,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 		// Fast lane: the whole flow rides the best line alone and the other line holds its reserve.
 		if lane := s.fastLanePath(paths, ready, transit, now); lane != nil {
 			if ready[lane] > timestamp+.000001 {
+				s.stats.BulkHoldLane++
 				wait := time.Duration((ready[lane] - timestamp) * float64(time.Second))
 				return false, now.Add(max(wait, 100*time.Microsecond)), nil
 			}
@@ -808,6 +818,8 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 			if at > timestamp {
 				wait = time.Duration((at - timestamp) * float64(time.Second))
 			}
+			s.stats.BulkHoldPin++
+			s.stats.BulkHoldPinUS += uint64(wait / time.Microsecond)
 			return false, now.Add(wait), nil
 		}
 		reordered := []*receivePath{chosen}
@@ -821,6 +833,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 	if !f.stripeOn && !f.laneOn {
 		var wait time.Duration
 		if available, wait = s.copyGate(available, size, now, timestamp); available == nil {
+			s.stats.BulkHoldCopyGate++
 			return false, now.Add(wait), nil
 		}
 	}
@@ -865,6 +878,7 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 			return true, now, nil
 		}
 	}
+	s.stats.BulkHoldWrite++
 	return false, now.Add(time.Millisecond), nil
 }
 

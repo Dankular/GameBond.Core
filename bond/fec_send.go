@@ -117,7 +117,7 @@ func (s *Sender) otherAny(used *receivePath, paths []*receivePath, size int, now
 	var best *receivePath
 	bestScore := math.Inf(1)
 	for _, p := range s.fitPaths(paths, size) {
-		if p == used || (!ungated && s.atRisk(p, now)) {
+		if p == used || p.budget.Bloated(ts) || (!ungated && s.atRisk(p, now)) {
 			continue
 		}
 		if !ungated {
