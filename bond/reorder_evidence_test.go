@@ -79,3 +79,31 @@ func TestEvidenceHoldAsksForRepairWhenEveryLineHasPassed(t *testing.T) {
 		t.Fatalf("missing = %v, want number 5 requested at once", missing)
 	}
 }
+
+func TestEvidenceHoldAsksForLaterHolesWithoutWaitingForTheFirst(t *testing.T) {
+	r, _ := NewReorder(DefaultReorderConfig())
+	r.SetEvidenceHold(true)
+	a := PathKey{1, netip.MustParseAddrPort("192.0.2.1:1")}
+	b := PathKey{2, netip.MustParseAddrPort("192.0.2.2:1")}
+	now := time.Unix(100, 0)
+	for n := uint64(0); n < 5; n++ {
+		r.PushVia(7, n, evidenceTCPPacket(byte(n)), now, a)
+		r.PushVia(7, n, evidenceTCPPacket(byte(n)), now, b)
+	}
+	// 5 and 12 are lost on both lines; both lines go on past them.
+	for n := uint64(6); n < 40; n++ {
+		if n == 12 {
+			continue
+		}
+		now = now.Add(100 * time.Microsecond) // well inside the hold timeout
+		r.PushVia(7, n, evidenceTCPPacket(byte(n)), now, a)
+		r.PushVia(7, n, evidenceTCPPacket(byte(n)), now, b)
+	}
+	got := map[uint64]bool{}
+	for _, m := range r.Missing(now, time.Hour, 8, nil) {
+		got[m.Number] = true
+	}
+	if !got[5] || !got[12] {
+		t.Fatalf("missing = %v, want both 5 and 12 requested at once", got)
+	}
+}

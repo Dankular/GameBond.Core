@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"errors"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -99,7 +100,9 @@ type orderedFlow struct {
 	// goneAt is expected+1 when every active line has passed the number the flow is waiting for: it will not arrive by
 	// itself, so a repair is asked for at once and the flow waits out the repair's round trip instead of the timer.
 	goneAt uint64
-	born   time.Time
+	// laterScanAt throttles Missing's look at the holes behind the first one.
+	laterScanAt time.Time
+	born        time.Time
 }
 
 // lineMark is the highest flow number seen on one line and when it was last heard from.
@@ -110,6 +113,8 @@ type lineMark struct {
 }
 
 const (
+	// laterScanEvery bounds how often Missing sorts a flow's held numbers to look for holes behind the first.
+	laterScanEvery = 2 * time.Millisecond
 	// evidenceSlack is how many numbers past a missing one a line must have delivered before that line is taken to
 	// have lost it. The two copies of a packet leave a few packets apart, so a line can legitimately deliver a few
 	// later numbers first.
@@ -161,14 +166,16 @@ func (r *Reorder) lineActiveNow(now time.Time) int {
 	return n
 }
 
-// settled reports whether the number the flow is waiting for can no longer arrive: every line that is carrying traffic has
-// already delivered numbers well past it for this flow. A line that has carried other flows but has not delivered for this
-// flow since its current burst began (the flow is new, or came back after an idle spell) still owes the number for
-// lineActive, so the opening packets of a burst are covered too: their twins are still in flight.
-func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
+// goneLimit is the verdict "this number can no longer arrive by itself" for every number of the flow at once: numbers below
+// the returned limit have been passed by every line that is carrying traffic by at least evidenceSlack. A line that has
+// carried other flows but has not delivered for this flow since its current burst began (the flow is new, or came back after
+// an idle spell) still owes the number for lineActive, so the opening packets of a burst are covered too: their twins are
+// still in flight. ok is false while such a line is owed.
+func (r *Reorder) goneLimit(f *orderedFlow, now time.Time) (limit uint64, ok bool) {
 	if r.expectedLines > r.lineActiveNow(now) && now.Sub(f.born) < lineActive {
-		return false // a ready line has not delivered anything yet: its copies are still in flight
+		return 0, false // a ready line has not delivered anything yet: its copies are still in flight
 	}
+	low := uint64(math.MaxUint64)
 	for key, at := range r.lineSeen {
 		if now.Sub(at) >= lineActive {
 			continue
@@ -181,15 +188,27 @@ func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
 		}
 		if mark < 0 || f.lines[mark].at.Before(f.born) || now.Sub(f.lines[mark].at) >= lineActive {
 			if now.Sub(f.born) < lineActive {
-				return false
+				return 0, false
 			}
 			continue
 		}
-		if f.lines[mark].max < f.expected+evidenceSlack {
-			return false
+		if f.lines[mark].max < low {
+			low = f.lines[mark].max
 		}
 	}
-	return true
+	if low == math.MaxUint64 {
+		return math.MaxUint64, true
+	}
+	if low < evidenceSlack {
+		return 0, true
+	}
+	return low - evidenceSlack + 1, true
+}
+
+// settled reports whether the number the flow is waiting for can no longer arrive: see goneLimit.
+func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
+	limit, ok := r.goneLimit(f, now)
+	return ok && limit > f.expected
 }
 
 type ReorderConfig struct {
@@ -625,6 +644,23 @@ func (r *Reorder) Missing(now time.Time, delay time.Duration, limit int, predica
 		if f.idle() {
 			r.closeIfIdle(f)
 			continue
+		}
+		if r.evidence && len(f.numbers) >= 2 && now.Sub(f.laterScanAt) >= laterScanEvery && (predicate == nil || predicate(f.pending[f.numbers[0]].payload)) {
+			// Holes behind the first one are judged on their own. Otherwise a second double-lost number that opens while
+			// the first is being repaired is only asked for once the first is back, and its own repair then arrives after
+			// the hold deadline.
+			f.laterScanAt = now
+			if gl, ok := r.goneLimit(f, now); ok && gl > f.numbers[0] {
+				sorted := append([]uint64(nil), f.numbers...)
+				slices.Sort(sorted)
+				for a := 0; a+1 < len(sorted) && len(out) < limit; a++ {
+					for n := sorted[a] + 1; n < sorted[a+1] && n < gl && len(out) < limit; n++ {
+						if f.seen.Check(n) == ReplayNew {
+							out = append(out, MissingPacket{f.id, n})
+						}
+					}
+				}
+			}
 		}
 		gone := f.goneAt != 0 && f.goneAt == f.expected+1
 		if len(f.numbers) == 0 || (!gone && now.Before(f.deadline.Add(delay-r.config.Timeout))) || (predicate != nil && !predicate(f.pending[f.numbers[0]].payload)) {
