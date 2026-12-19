@@ -97,7 +97,7 @@ type Sender struct {
 	heatAt            time.Time
 	strictDuplication bool
 	// compact sends payload frames in the 30-byte wire form (codec_compact.go); receivers always accept both.
-	compact bool
+	compact           bool
 	burst             burstModel      // how losses cluster (burstmodel.go)
 	deferred          []deferredFrame // staggered parity rows waiting for their time
 	lru               list.List
@@ -117,6 +117,7 @@ type Sender struct {
 	repairTokens      float64
 	repairTokensAt    time.Time
 	failover          bool
+	repairFastDup     bool
 	pinning           bool
 	stripeMbps        float64
 	calmUntil         time.Time
@@ -128,7 +129,7 @@ type Sender struct {
 	lane              *receivePath
 	laneSince         time.Time
 	laneFullAt        map[*receivePath]time.Time
-	labMode           bool        // preserve modeled path loss and delay instead of adaptively masking them
+	labMode           bool // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
 	failoverBeforeLab bool
 	lossTracking      bool
@@ -876,6 +877,10 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 // SetStrictDuplication makes duplicated bulk wait for its second copy to fit instead of falling
 // back to parity: delivery then caps at the slower line, with every packet fully duplicated.
 func (s *Sender) SetStrictDuplication(on bool) { s.strictDuplication = on }
+
+// SetRepairFastDup sends each repair request twice on the fastest line and each repair resend twice on its line, so
+// one lost request or resend does not cost the held flow another round trip. It costs about the loss rate in extra bytes.
+func (s *Sender) SetRepairFastDup(on bool) { s.repairFastDup = on }
 
 // SetCompactFrames sends payload-kind frames in the compact wire form. Enable it only once every peer runs a build
 // whose receiver expands compact frames.

@@ -58,6 +58,8 @@ type SessionOptions struct {
 	EvidenceHold bool
 	// PolicySeed starts each path budget at this fraction of its policy rate (0 = off).
 	PolicySeed float64
+	// RepairFastDup sends each repair request and resend twice (see Sender.SetRepairFastDup).
+	RepairFastDup bool
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -129,6 +131,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.SetStripeAbove(options.StripeAbove)
 	sender.SetFastLane(options.FastLaneAbove)
 	sender.SetStrictDuplication(options.StrictDuplication)
+	sender.SetRepairFastDup(options.RepairFastDup)
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)
