@@ -99,6 +99,7 @@ type orderedFlow struct {
 	// goneAt is expected+1 when every active line has passed the number the flow is waiting for: it will not arrive by
 	// itself, so a repair is asked for at once and the flow waits out the repair's round trip instead of the timer.
 	goneAt uint64
+	born   time.Time
 }
 
 // lineMark is the highest flow number seen on one line and when it was last heard from.
@@ -130,22 +131,38 @@ func (f *orderedFlow) noteLine(key PathKey, number uint64, now time.Time) {
 	f.lines = append(f.lines, lineMark{key, number, now})
 }
 
-// activeLines is how many lines have carried this flow recently.
-func (f *orderedFlow) activeLines(now time.Time) int {
+// lineActiveNow is how many lines have carried any flow recently (see Reorder.lineSeen).
+func (r *Reorder) lineActiveNow(now time.Time) int {
 	n := 0
-	for _, l := range f.lines {
-		if now.Sub(l.at) < lineActive {
+	for _, at := range r.lineSeen {
+		if now.Sub(at) < lineActive {
 			n++
 		}
 	}
 	return n
 }
 
-// settled reports whether the number the flow is waiting for can no longer arrive: every line that is still carrying
-// the flow has already delivered numbers well past it. Waiting any longer would only add delay.
-func (f *orderedFlow) settled(now time.Time) bool {
-	for _, l := range f.lines {
-		if now.Sub(l.at) < lineActive && l.max < f.expected+evidenceSlack {
+// settled reports whether the number the flow is waiting for can no longer arrive: every line that is carrying traffic has
+// already delivered numbers well past it for this flow. A line that has carried other flows but not yet this one still
+// owes the number while the flow is new (its first packets are in flight), so a flow's opening packets are covered too.
+func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
+	for key, at := range r.lineSeen {
+		if now.Sub(at) >= lineActive {
+			continue
+		}
+		mark := -1
+		for i := range f.lines {
+			if f.lines[i].key == key {
+				mark = i
+			}
+		}
+		if mark < 0 {
+			if now.Sub(f.born) < lineActive {
+				return false
+			}
+			continue
+		}
+		if now.Sub(f.lines[mark].at) < lineActive && f.lines[mark].max < f.expected+evidenceSlack {
 			return false
 		}
 	}
@@ -219,6 +236,9 @@ type Reorder struct {
 	// it as soon as the lines show the missing packet is gone, instead of delivering on first arrival.
 	evidence        bool
 	evidenceFlushes uint64
+	// lineSeen is when each line last carried a packet of any flow. A new flow inherits it, so its opening packets are
+	// held for the other line's copy too instead of only once that line has delivered for the flow.
+	lineSeen map[PathKey]time.Time
 }
 
 // SetEvidenceHold turns the evidence-based TCP hold on or off. It only applies to packets pushed with PushVia.
@@ -396,6 +416,10 @@ func (r *Reorder) PushVia(id, number uint64, payload []byte, now time.Time, key 
 	if !r.evidence {
 		return r.push(id, number, payload, now, false)
 	}
+	if r.lineSeen == nil {
+		r.lineSeen = make(map[PathKey]time.Time, 4)
+	}
+	r.lineSeen[key] = now
 	f := r.flows[id]
 	if f == nil {
 		out := r.push(id, number, payload, now, true)
@@ -407,7 +431,7 @@ func (r *Reorder) PushVia(id, number uint64, payload []byte, now time.Time, key 
 	f.noteLine(key, number, now)
 	out := r.push(id, number, payload, now, true)
 	if f = r.flows[id]; f != nil {
-		if len(f.numbers) > 0 && f.numbers[0] != f.expected && f.settled(now) && f.goneAt != f.expected+1 {
+		if len(f.numbers) > 0 && f.numbers[0] != f.expected && r.settled(f, now) && f.goneAt != f.expected+1 {
 			f.goneAt = f.expected + 1
 			r.evidenceFlushes++
 		}
@@ -422,7 +446,7 @@ func (r *Reorder) push(id, number uint64, payload []byte, now time.Time, viaLine
 		if len(r.flows) >= r.config.MaxFlows {
 			r.remove(r.lru.Front().Value.(*orderedFlow), false)
 		}
-		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}, fresh: true}
+		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}, fresh: true, born: now}
 		f.lru = r.lru.PushBack(f)
 		r.flows[id] = f
 	}
@@ -466,7 +490,7 @@ func (r *Reorder) push(id, number uint64, payload []byte, now time.Time, viaLine
 		r.stats.Delivered++
 		r.advance(f, number)
 		r.drain(f, &out)
-	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6 && !(viaLine && r.evidence && f.activeLines(now) >= 2)) {
+	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6 && !(viaLine && r.evidence && r.lineActiveNow(now) >= 2)) {
 		for len(f.numbers) > 0 && f.numbers[0] < number {
 			r.flush(f, &out, true)
 		}
