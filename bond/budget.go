@@ -225,6 +225,12 @@ func (b *Budget) RecordWait(start, end float64) error {
 	return nil
 }
 func (b *Budget) UnpacedSent(size int, now float64, control bool) error {
+	return b.unpacedSent(size, now, control, false)
+}
+
+// unpacedSent charges size to the line's rate clock. credited gives it the same burst credit Sent has: only a bulk
+// redundancy copy asks for it (see SentCopy); parity, repairs, priority and control frames keep the strict clock.
+func (b *Budget) unpacedSent(size int, now float64, control, credited bool) error {
 	if !validSize(size) || !validTime(now) || now < b.observed {
 		return ErrFrame
 	}
@@ -242,7 +248,14 @@ func (b *Budget) UnpacedSent(size int, now float64, control bool) error {
 		b.priorityBytes += uint64(size + 28)
 		b.priorityPackets++
 	}
-	proposed := math.Max(now, b.next) + wire/b.rate
+	// A bulk copy rides the line's clock like a primary, so it gets the same credit. Without it each copy restarted the
+	// clock at "now", erasing the burst credit the primaries had built up, so a line carrying both released about one
+	// packet per wakeup (50 of ~92 Mbit/s at a 1 ms wake, 2026-12-19).
+	start := now
+	if credited {
+		start = now - b.credit
+	}
+	proposed := math.Max(start, b.next) + wire/b.rate
 	bounded := math.Min(proposed, now+.1)
 	if bounded < proposed {
 		b.debtSaturations++
@@ -298,7 +311,7 @@ func (b *Budget) SentCopy(sequence uint64, size int, now float64) (bool, error) 
 	b.lastSent = sequence
 	b.sentBytes += uint64(size)
 	b.sentPackets++
-	if err := b.UnpacedSent(size, now, false); err != nil {
+	if err := b.unpacedSent(size, now, false, true); err != nil {
 		return false, err
 	}
 	if len(b.pending) >= b.pendingCap {
