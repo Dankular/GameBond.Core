@@ -60,7 +60,7 @@ type SenderStats struct {
 	PayloadPackets, PayloadBytes, Copies, StripedPackets, PriorityCopies, TCPControlPackets, WireLimited, SocketErrors, RepairCopies, RepairRequests, RepairUnavailableSent, RepairExhausted, RepairNANotCached, RepairNAAged, RepairNAAttempts, RepairThrottled, MTUNoFit, FailoverSuspected, FailoverRecovered, FailoverReplayed, FailoverReplayDropped, LossSteered, BulkDuplicates, BulkDupSkipped, ParitySent, FlowsPinned, FastReroutes, PinSpills, HeavyStriped, BackboneCopies, StripePaths uint64
 	// Why Bulk declined to send the packet at the head of the queue (each decline holds every flow behind it until the
 	// returned wake time). WaitUS sums the wake delays the sender asked for, so WaitUS/count is the mean hold.
-	BulkHoldNoEligible, BulkHoldMTU, BulkHoldNoPathReady, BulkHoldNoPathReadyUS, BulkHoldStripe, BulkHoldLane, BulkHoldPin, BulkHoldPinUS, BulkHoldCopyGate, BulkHoldWrite uint64
+	BulkHoldNoEligible, BulkHoldMTU, BulkHoldByWindow, BulkHoldByRate, BulkHoldByWire, BulkHoldRateUS, BulkHoldNoPathReady, BulkHoldNoPathReadyUS, BulkHoldStripe, BulkHoldLane, BulkHoldPin, BulkHoldPinUS, BulkHoldCopyGate, BulkHoldWrite uint64
 	// Selective-acknowledgement loss handling: frames seen lost on a path, answered by an
 	// immediate resend, held back because a sibling copy may still arrive, or not
 	// recoverable (no cached payload: UDP, or too old).
@@ -763,6 +763,22 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 			}
 		}
 		hold := time.Duration(math.Max(0, earliest-timestamp) * float64(time.Second))
+		// Which gate kept the earliest line from sending: its window (or tracked-packet cap), its rate clock, or its wire pacer.
+		for _, p := range paths {
+			if ready[p] > earliest+.000001 {
+				continue
+			}
+			switch {
+			case len(p.budget.pending) >= p.budget.pendingCap || p.budget.inflight+float64(size) > math.Max(float64(size), float64(p.budget.Window())):
+				s.stats.BulkHoldByWindow++
+			case p.pacer.ReadyAt(size+28+reserve, timestamp) > p.budget.next:
+				s.stats.BulkHoldByWire++
+			default:
+				s.stats.BulkHoldByRate++
+				s.stats.BulkHoldRateUS += uint64(hold / time.Microsecond)
+			}
+			break
+		}
 		s.stats.BulkHoldNoPathReady++
 		s.stats.BulkHoldNoPathReadyUS += uint64(hold / time.Microsecond)
 		return false, now.Add(hold), nil

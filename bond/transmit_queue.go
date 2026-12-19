@@ -26,7 +26,7 @@ type TransmitQueueStats struct {
 	MTUDropped                   uint64
 	// PriorityWaitMaxMS and the over-counters report how long urgent packets
 	// sat in the queue before being written (0 means released immediately).
-	ExpiredInWait, PrioritySent, PriorityWaitOver1ms, PriorityWaitOver5ms uint64
+	PumpCalls, ExpiredInWait, PrioritySent, PriorityWaitOver1ms, PriorityWaitOver5ms uint64
 	PriorityWaitMaxMS                                                     float64
 	QueuedPackets, QueuedBytes, PeakPackets                               int
 }
@@ -153,6 +153,7 @@ func (q *TransmitQueue) EnqueueAt(packet QueuedPacket, now time.Time) bool {
 // wakeup; Receive/Tick and newly admitted urgent traffic may wake it earlier.
 func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, error) {
 	q.syncPeer()
+	q.stats.PumpCalls++
 	if q.qos != nil {
 		q.qos.Observe(q.sender, now)
 	}

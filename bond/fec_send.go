@@ -112,12 +112,17 @@ func (s *Sender) bulkProtect(f *sendFlow, number uint64, payload []byte, used *r
 // ungated skips the path's window and pacing gate: a redundancy copy must not have
 // to win a place in line against the traffic it protects. The copy is still
 // charged to the path's wire accounting by the caller.
+// bloatCopyMinSize is the frame size above which a redundancy copy keeps off a bloated line (smaller ones always go).
+const bloatCopyMinSize = 500
+
 func (s *Sender) otherAny(used *receivePath, paths []*receivePath, size int, now time.Time, ungated bool) *receivePath {
 	ts := s.r.seconds(now)
 	var best *receivePath
 	bestScore := math.Inf(1)
 	for _, p := range s.fitPaths(paths, size) {
-		if p == used || p.budget.Bloated(ts) || (!ungated && s.atRisk(p, now)) {
+		// A bloated line is skipped for bulk-sized copies only: a game or voice packet is a few hundred bytes, adds
+		// nothing to the queue, and its copy is the loss protection that traffic depends on.
+		if p == used || (size > bloatCopyMinSize && p.budget.Bloated(ts)) || (!ungated && s.atRisk(p, now)) {
 			continue
 		}
 		if !ungated {
