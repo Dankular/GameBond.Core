@@ -182,7 +182,6 @@ func recoveryOptionsHash(options SessionOptions) ([32]byte, error) {
 		L2                   bool
 		L2FrameMTU           int
 		FlowPinning          bool
-		CoDel                bool
 		StripeAbove          float64
 		ParityRowsMin        int
 		ParityRowsMax        int
@@ -197,7 +196,7 @@ func recoveryOptionsHash(options SessionOptions) ([32]byte, error) {
 		Redundant: options.Redundant, LossTracking: options.LossTracking,
 		PathMTUDiscovery: options.PathMTUDiscovery, FailoverReplay: options.FailoverReplay,
 		L2: options.L2, L2FrameMTU: options.L2FrameMTU, FlowPinning: options.FlowPinning,
-		CoDel: options.CoDel, StripeAbove: options.StripeAbove,
+		StripeAbove: options.StripeAbove,
 		ParityRowsMin: options.ParityRowsMin, ParityRowsMax: options.ParityRowsMax,
 		DelayControl: options.DelayControl, DelayAssertive: options.DelayAssertive,
 		LabMode: options.LabMode,

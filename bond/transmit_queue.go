@@ -20,7 +20,6 @@ type QueuedPacket struct {
 type TransmitQueueStats struct {
 	Admitted, Completed, Expired, Rejected, EvictedBulk uint64
 	PeerResetDropped                                    uint64
-	CoDelDropped, CoDelMarked                           uint64
 	// ExpiredPriority and ExpiredBulk split Expired by queue: packets that outlived
 	// their class's max age before they could be sent.
 	ExpiredPriority, ExpiredBulk uint64
@@ -44,8 +43,6 @@ type TransmitQueue struct {
 	hasPeer             bool
 	classes             [64]int
 	qos                 *AdaptiveQoS
-	codel               bool
-	codelState          codelState
 }
 
 func NewTransmitQueue(sender *Sender, capacity, byteLimit int) (*TransmitQueue, error) {
@@ -95,7 +92,7 @@ func (q *TransmitQueue) Enqueue(packet QueuedPacket) bool {
 }
 
 // EnqueueAt admits a packet at the caller's event time. Session uses this so
-// queue sojourn, expiry, and CoDel all share the same clock as Pump.
+// queue sojourn and expiry share the same clock as Pump.
 func (q *TransmitQueue) EnqueueAt(packet QueuedPacket, now time.Time) bool {
 	q.syncPeer()
 	if IsTCPControl(packet.Payload) {
@@ -111,7 +108,7 @@ func (q *TransmitQueue) EnqueueAt(packet QueuedPacket, now time.Time) bool {
 	}
 	// Bulk traffic gets a deeper class limit than the 256-packet policy default: a TCP
 	// burst arriving at line rate faster than the paced uplink drains would otherwise be
-	// rejected, which makes the sender collapse. Delay is still bounded by CoDel and MaxAge.
+	// rejected, which makes the sender collapse. Delay is still bounded by MaxAge.
 	if limit := packet.ClassCapacity; limit > 0 && !packet.Priority && !packet.Replicate && limit < bulkClassFloor {
 		packet.ClassCapacity = bulkClassFloor
 	}
@@ -212,18 +209,6 @@ func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, e
 				q.stats.ExpiredInWait++ // aged out while pacing or the window held it back
 			}
 			continue
-		}
-		if q.codel && !p.queuedAt.IsZero() {
-			switch q.codelState.judge(fqCoDelKey(p.fqBucket), now.Sub(p.queuedAt), q.bulk.Bytes(), q.sender.r.mtu, ecnCapable(p.Payload), now) {
-			case codelDrop:
-				q.popBulk()
-				q.stats.CoDelDropped++
-				continue
-			case codelMark:
-				if markCE(p.Payload) {
-					q.stats.CoDelMarked++
-				}
-			}
 		}
 		sent, next, err := q.sender.Bulk(p.Payload, p.Flow, now, writer)
 		if err != nil {

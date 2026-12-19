@@ -38,7 +38,7 @@ type SessionOptions struct {
 	// L2FrameMTU is the largest Ethernet frame carried (0 = DefaultL2FrameMTU). Larger frames are
 	// dropped and counted, never fragmented or passed silently.
 	L2FrameMTU                   int
-	FlowPinning, CoDel           bool
+	FlowPinning                  bool
 	StripeAbove                  float64
 	FastLaneAbove                float64 // heavy bulk rides the best line alone, parity as its reserve (fastlane.go); 0 = off
 	ParityRowsMin, ParityRowsMax int
@@ -157,7 +157,6 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 		return nil, err
 	}
 	transmit, _ := NewTransmitQueue(sender, 4096, 8*1024*1024)
-	transmit.EnableCoDel(options.CoDel)
 	transmit.SetQoS(qos)
 	inject, _ := NewInjectionQueue(4096, 4*1024*1024)
 	sess := &Session{Receiver: r, Sender: sender, Transmit: transmit, Inject: inject, classifier: classifier, qos: qos, options: options}
