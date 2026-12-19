@@ -158,7 +158,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	transmit, _ := NewTransmitQueue(sender, 4096, 8*1024*1024)
+	transmit, _ := NewTransmitQueue(sender, 8192, 16*1024*1024)
 	transmit.SetQoS(qos)
 	inject, _ := NewInjectionQueue(4096, 4*1024*1024)
 	sess := &Session{Receiver: r, Sender: sender, Transmit: transmit, Inject: inject, classifier: classifier, qos: qos, options: options}

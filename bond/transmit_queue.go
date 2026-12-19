@@ -85,7 +85,9 @@ func (q *TransmitQueue) popBulk() QueuedPacket {
 }
 
 // bulkClassFloor is the minimum per-class packet limit for bulk traffic.
-const bulkClassFloor = 2048
+// bulkClassFloor is sized to what MaxAge (1 s) can hold at line rate, so the age limit, not a packet count, bounds the
+// delay. At 2048 a 16-flow start overflowed it in two seconds and the 1.7k rejections left TCP crawling for five more.
+const bulkClassFloor = 8192
 
 func (q *TransmitQueue) Enqueue(packet QueuedPacket) bool {
 	return q.EnqueueAt(packet, time.Now())
