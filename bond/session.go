@@ -51,6 +51,11 @@ type SessionOptions struct {
 	// StrictDuplication holds a duplicated bulk packet until its second copy fits on another line, so no packet leaves on a
 	// single line (a lone copy on the slower line arrives late and reads as loss to TCP). Off by default.
 	StrictDuplication bool
+
+	// EvidenceHold makes TCP wait behind a hole for its twin on the other line and release it as soon as every active
+	// line has delivered past the missing number, instead of delivering on first arrival (which reads as loss to TCP
+	// when a copy is lost). Needs two or more lines and duplication; off by default.
+	EvidenceHold bool
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -129,6 +134,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	if options.LabMode {
 		r.SetLabMode(true)
 	}
+	r.SetEvidenceHold(options.EvidenceHold)
 	sender.EnableDelayControl(options.DelayControl)
 	sender.SetDelayAssertive(options.DelayAssertive)
 	classifier, err := NewClassifier(options.Policies, options.GamePorts, options.QoS)

@@ -177,6 +177,9 @@ type Receiver struct {
 	lastProbe            time.Time
 	probes               map[[24]byte]pendingProbe
 	reorderBase          time.Duration
+	// evidenceHold makes TCP wait behind a hole for its twin on the other line, releasing it once every active line has
+	// moved past the missing number (see Reorder.PushVia). Off by default.
+	evidenceHold         bool
 	expected             []PathKey // see expectedCopyPaths
 	expectedAt           time.Time
 	mtuDiscovery         bool
@@ -820,7 +823,8 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		if r.arrived != nil {
 			r.arrived(MissingPacket{flow, number}, now)
 		}
-		out.Deliver = r.reorder.Push(flow, number, payload[24:], now)
+		r.reorder.SetEvidenceHold(r.evidenceHold)
+		out.Deliver = r.reorder.PushVia(flow, number, payload[24:], now, PathKey{local, endpoint})
 		r.accountArrival(p, flow, number, r.reorder.stats.Duplicates != duplicates, now)
 		for _, hit := range r.fecData(flow, number, payload[24:], now) {
 			out.Deliver = append(out.Deliver, r.reorder.Push(hit.flow, hit.number, hit.payload, now)...)
@@ -1168,15 +1172,6 @@ func (r *Receiver) updateReorderBudget() {
 	}
 	r.reorder.config.Timeout = time.Duration(timeout * float64(time.Second))
 	r.reorder.config.UDPTimeout = time.Duration(udp * float64(time.Second))
-	if DebugTCPHold > 0 { // TEMPORARY experiment
-		r.reorder.config.Timeout = DebugTCPHold
-	}
-	if DebugTCPAuto && count >= 2 && r.skewSamples >= 200 { // TEMPORARY experiment
-		hold := math.Min(tcpHoleCeiling, 1.25*r.skewPeakMS/1000+4*jitter+.002)
-		r.reorder.config.Timeout = time.Duration(hold * float64(time.Second))
-		r.reorder.config.FirstArrivalTCP = false
-		DebugLastHoldMS.Store(uint64(hold * 1e6))
-	}
 }
 
 // tcpHoleCeiling bounds how long a TCP hole may hold a flow while its repair is on the way.
@@ -1407,3 +1402,6 @@ func (r *Receiver) pruneStalePaths(now time.Time) {
 		}
 	}
 }
+
+// SetEvidenceHold turns the evidence-based TCP hold on or off.
+func (r *Receiver) SetEvidenceHold(on bool) { r.evidenceHold = on }
