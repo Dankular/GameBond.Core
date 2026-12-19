@@ -824,6 +824,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			r.arrived(MissingPacket{flow, number}, now)
 		}
 		r.reorder.SetEvidenceHold(r.evidenceHold)
+		r.reorder.SetExpectedLines(len(r.expectedCopyPaths(now)))
 		out.Deliver = r.reorder.PushVia(flow, number, payload[24:], now, PathKey{local, endpoint})
 		r.accountArrival(p, flow, number, r.reorder.stats.Duplicates != duplicates, now)
 		for _, hit := range r.fecData(flow, number, payload[24:], now) {

@@ -118,7 +118,20 @@ const (
 	lineActive = 250 * time.Millisecond
 )
 
+// pruneAfter is how long a line may be silent before its entry is dropped. A peer whose source port changes (NAT rebind,
+// roaming) adds a key each time, so the tables would otherwise grow for the life of the session.
+const pruneAfter = 4 * lineActive
+
 func (f *orderedFlow) noteLine(key PathKey, number uint64, now time.Time) {
+	if len(f.lines) >= 8 {
+		kept := f.lines[:0]
+		for _, l := range f.lines {
+			if now.Sub(l.at) < pruneAfter || l.key == key {
+				kept = append(kept, l)
+			}
+		}
+		f.lines = kept
+	}
 	for i := range f.lines {
 		if f.lines[i].key == key {
 			if number > f.lines[i].max {
@@ -129,6 +142,12 @@ func (f *orderedFlow) noteLine(key PathKey, number uint64, now time.Time) {
 		}
 	}
 	f.lines = append(f.lines, lineMark{key, number, now})
+}
+
+// multiLine reports whether packets should be expected on two or more lines: the receiver has that many ready, or that many
+// have been heard from recently.
+func (r *Reorder) multiLine(now time.Time) bool {
+	return r.expectedLines >= 2 || r.lineActiveNow(now) >= 2
 }
 
 // lineActiveNow is how many lines have carried any flow recently (see Reorder.lineSeen).
@@ -143,9 +162,13 @@ func (r *Reorder) lineActiveNow(now time.Time) int {
 }
 
 // settled reports whether the number the flow is waiting for can no longer arrive: every line that is carrying traffic has
-// already delivered numbers well past it for this flow. A line that has carried other flows but not yet this one still
-// owes the number while the flow is new (its first packets are in flight), so a flow's opening packets are covered too.
+// already delivered numbers well past it for this flow. A line that has carried other flows but has not delivered for this
+// flow since its current burst began (the flow is new, or came back after an idle spell) still owes the number for
+// lineActive, so the opening packets of a burst are covered too: their twins are still in flight.
 func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
+	if r.expectedLines > r.lineActiveNow(now) && now.Sub(f.born) < lineActive {
+		return false // a ready line has not delivered anything yet: its copies are still in flight
+	}
 	for key, at := range r.lineSeen {
 		if now.Sub(at) >= lineActive {
 			continue
@@ -156,13 +179,13 @@ func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
 				mark = i
 			}
 		}
-		if mark < 0 {
+		if mark < 0 || f.lines[mark].at.Before(f.born) || now.Sub(f.lines[mark].at) >= lineActive {
 			if now.Sub(f.born) < lineActive {
 				return false
 			}
 			continue
 		}
-		if now.Sub(f.lines[mark].at) < lineActive && f.lines[mark].max < f.expected+evidenceSlack {
+		if f.lines[mark].max < f.expected+evidenceSlack {
 			return false
 		}
 	}
@@ -239,10 +262,16 @@ type Reorder struct {
 	// lineSeen is when each line last carried a packet of any flow. A new flow inherits it, so its opening packets are
 	// held for the other line's copy too instead of only once that line has delivered for the flow.
 	lineSeen map[PathKey]time.Time
+	// expectedLines is how many lines the receiver has ready. Before the slower line's first packet arrives lineSeen knows
+	// only the fast line; without this the start of a session would be taken for a single-line flow.
+	expectedLines int
 }
 
 // SetEvidenceHold turns the evidence-based TCP hold on or off. It only applies to packets pushed with PushVia.
 func (r *Reorder) SetEvidenceHold(on bool) { r.evidence = on }
+
+// SetExpectedLines tells the reorder buffer how many lines are ready, including ones that have not yet delivered anything.
+func (r *Reorder) SetExpectedLines(n int) { r.expectedLines = n }
 
 // EvidenceFlushes is how many holes were found lost on every active line (and asked for from the repair cache at once).
 func (r *Reorder) EvidenceFlushes() uint64 { return r.evidenceFlushes }
@@ -419,8 +448,18 @@ func (r *Reorder) PushVia(id, number uint64, payload []byte, now time.Time, key 
 	if r.lineSeen == nil {
 		r.lineSeen = make(map[PathKey]time.Time, 4)
 	}
+	if len(r.lineSeen) >= 8 {
+		for k, at := range r.lineSeen {
+			if now.Sub(at) >= pruneAfter && k != key {
+				delete(r.lineSeen, k)
+			}
+		}
+	}
 	r.lineSeen[key] = now
 	f := r.flows[id]
+	if f != nil && now.Sub(f.last) >= lineActive {
+		f.born = now // back after an idle spell: a new burst, whose twins are still in flight
+	}
 	if f == nil {
 		out := r.push(id, number, payload, now, true)
 		if f = r.flows[id]; f != nil {
@@ -490,7 +529,7 @@ func (r *Reorder) push(id, number uint64, payload []byte, now time.Time, viaLine
 		r.stats.Delivered++
 		r.advance(f, number)
 		r.drain(f, &out)
-	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6 && !(viaLine && r.evidence && r.lineActiveNow(now) >= 2)) {
+	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6 && !(viaLine && r.evidence && r.multiLine(now))) {
 		for len(f.numbers) > 0 && f.numbers[0] < number {
 			r.flush(f, &out, true)
 		}
