@@ -166,3 +166,29 @@ func TestSteadyHighRTTIsNotBloat(t *testing.T) {
 		t.Fatal("propagation delay alone must not count as a standing queue")
 	}
 }
+
+// A jittery line's RTT variance must not hide a deep standing queue: with ~60 ms of jitter the variance-scaled delay
+// threshold sits far above the queue, but copies must still keep off a line holding 150 ms of it.
+func TestJitteryPathWithDeepQueueIsStillBloated(t *testing.T) {
+	b, _ := NewBudget(100, 100)
+	var delivered uint64
+	now := 0.0
+	step := func(rtt, jitter float64, n int) {
+		for i := 0; i < n; i++ {
+			seq := uint64(int(delivered)/1400 + 1)
+			now += .02
+			b.Sent(seq, 1400, now)
+			delivered += 1400
+			j := jitter
+			if i%2 == 0 {
+				j = -jitter
+			}
+			b.Acknowledge(seq, delivered, now+rtt+j, 0)
+		}
+	}
+	step(.060, 0, 200)
+	step(.230, .060, 500) // base 60 ms, ~170 ms of queue, +-60 ms jitter
+	if !b.Bloated(now) {
+		t.Fatalf("a deep queue on a jittery line was not flagged: srtt %.3f var %.3f", b.srtt, b.rttVar)
+	}
+}

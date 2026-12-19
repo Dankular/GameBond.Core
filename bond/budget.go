@@ -574,7 +574,9 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 	// A standing queue this deep is evidence in itself, whatever fraction of the configured rate is in use: the
 	// configured rate is a ceiling, not a measurement, and redundancy copies bypass the pacer, so a line can be
 	// buried in its own copies while looking "app-limited". Redundancy copies keep off such a line (see Bloated).
-	if b.srtt-base > math.Max(bloatedQueue, 3*queueThreshold) {
+	// Judged against the base RTT and the delay floor only, never against the RTT variance: a jittery line (this is the
+	// one most likely to be buried) has a variance term so large that it would hide a 190 ms standing queue.
+	if b.srtt-base > math.Max(bloatedQueue, 3*math.Max(delayFloor, base*.5)) {
 		b.bloatUntil = now + bloatedHold
 	}
 	if busy && math.Max(0, b.srtt-base) > queueThreshold {
