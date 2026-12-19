@@ -864,6 +864,15 @@ func TestSessionL2ClassifiesAndCountsOversize(t *testing.T) {
 	if ok || s.stats.L2Oversize != 1 {
 		t.Fatalf("oversize not counted")
 	}
+	// Only frames the peer sent us are client data; our own outbound frames and control frames are not.
+	if s.stats.L2InboundData != 0 {
+		t.Fatalf("outbound frames counted as inbound data: %d", s.stats.L2InboundData)
+	}
+	s.classify(WrapFrame(eth(mac(1), mac(2), 0x88b5, make([]byte, 100))), true, now)
+	s.classify(WrapFrame(eth(bcast, mac(2), etherARP, make([]byte, 28))), true, now)
+	if s.stats.L2InboundData != 1 {
+		t.Fatalf("inbound data frames = %d, want 1 (control frames excluded)", s.stats.L2InboundData)
+	}
 }
 
 func l2Session(t *testing.T, on bool) *Session {

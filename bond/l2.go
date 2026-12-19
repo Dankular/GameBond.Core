@@ -908,7 +908,7 @@ func (c *Classifier) ClassifyFrame(frame []byte, now time.Time) (Classification,
 	return Classification{Info: IPv4Info{Flow: flow}, Tag: 0, Policy: c.policyFor(0), Reason: "l2_other"}, info, nil
 }
 
-func (s *Session) classifyFrame(payload []byte, now time.Time) (Classification, bool) {
+func (s *Session) classifyFrame(payload []byte, incoming bool, now time.Time) (Classification, bool) {
 	frame, _ := UnwrapFrame(payload)
 	if len(frame) > s.options.L2MTU() {
 		s.stats.L2Oversize++
@@ -922,6 +922,8 @@ func (s *Session) classifyFrame(payload []byte, now time.Time) (Classification, 
 	s.stats.L2Frames++
 	if info.Control {
 		s.stats.L2Control++
+	} else if incoming {
+		s.stats.L2InboundData++
 	}
 	return c, true
 }

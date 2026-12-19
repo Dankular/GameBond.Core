@@ -73,6 +73,8 @@ type SessionStats struct {
 	// Layer 2 carriage: frames accepted, of which control (ARP, DHCP, ND, IGMP, LLDP, EAPOL, BPDU),
 	// and frames refused for size or because carriage is off.
 	L2Frames, L2Control, L2Oversize, L2Refused uint64
+	// L2InboundData counts non-control frames the peer sent us (L2Frames also counts our own outbound frames).
+	L2InboundData uint64
 }
 type Session struct {
 	Receiver   *Receiver
@@ -182,7 +184,7 @@ func (s *Session) classify(packet []byte, incoming bool, now time.Time) (Classif
 			s.stats.L2Refused++
 			return Classification{}, false
 		}
-		return s.classifyFrame(packet, now)
+		return s.classifyFrame(packet, incoming, now)
 	}
 	if len(packet) > s.options.MTU {
 		s.stats.MTUDrops++
