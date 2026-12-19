@@ -122,6 +122,9 @@ type Sender struct {
 	failover          bool
 	repairFastDup     bool
 	pinning           bool
+	// backlog is how many bulk packets the transmit queue holds; the queue sets it before each Bulk call. A deep
+	// backlog means waiting for a busy pinned line costs more than the reordering a spill risks.
+	backlog int
 	stripeMbps        float64
 	calmUntil         time.Time
 	calmChecked       time.Time

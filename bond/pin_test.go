@@ -42,3 +42,38 @@ func TestFlowPinningSticksAndFastReroutes(t *testing.T) {
 		t.Fatalf("no fast reroute: %v %+v", hits, s.Stats())
 	}
 }
+
+// A pinned flow whose line is busy for a few milliseconds waits for it while the queue is shallow (keeps the flow in
+// order) and spills to the idle line at once when the queue is backed up (one parked head packet must not stall every
+// flow behind it).
+func TestPinSpillsImmediatelyWhenQueueIsBackedUp(t *testing.T) {
+	f, s, _ := senderFixture(t, 2)
+	s.SetFlowPinning(true)
+	if _, _, err := s.Bulk(steerPacket(), "pinned", f.now, func(Datagram) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	fl, err := s.flow("pinned", f.now)
+	if err != nil || fl.pin == nil {
+		t.Fatalf("flow not pinned: %v", err)
+	}
+	var paths []*receivePath
+	for _, p := range f.r.paths {
+		paths = append(paths, p)
+	}
+	var idle *receivePath
+	for _, p := range paths {
+		if p != fl.pin {
+			idle = p
+		}
+	}
+	ts := 100.0
+	ready := map[*receivePath]float64{fl.pin: ts + .005, idle: ts}
+	s.backlog = 0
+	if got, _ := s.pinChoose(fl, paths, []*receivePath{idle}, ready, ts); got != nil {
+		t.Fatal("a shallow queue must wait 5 ms for the pinned line")
+	}
+	s.backlog = pinBacklogSpill
+	if got, _ := s.pinChoose(fl, paths, []*receivePath{idle}, ready, ts); got != idle {
+		t.Fatal("a backed-up queue must spill to the idle line at once")
+	}
+}

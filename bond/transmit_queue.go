@@ -210,6 +210,7 @@ func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, e
 			}
 			continue
 		}
+		q.sender.backlog = q.stats.QueuedPackets
 		sent, next, err := q.sender.Bulk(p.Payload, p.Flow, now, writer)
 		if err != nil {
 			return due, err

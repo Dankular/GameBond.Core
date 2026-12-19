@@ -16,6 +16,13 @@ import "math"
 
 const pinSpillWait = 0.020 // seconds the pinned path may be busy before the flow spills
 
+// pinBacklogSpill is the queue depth at which a flow no longer waits for a busy pin: the sender serves one packet at a
+// time, so a head packet parked for its pinned line holds every flow behind it while the other line sits idle. When
+// 16 flows started together the exit drained 25% slower than packets arrived, the queue reached its limit in two
+// seconds and rejected 1,373 packets; TCP read that as loss. Every packet is duplicated and the receiver reorders,
+// so a spill is cheap.
+const pinBacklogSpill = 128
+
 // pinChoose picks the path for a flow from the usable set (paths) and those ready to
 // send now (available, best first). It returns nil when the flow should wait for its
 // pinned path, with the time that path becomes ready.
@@ -64,7 +71,7 @@ func (s *Sender) pinChoose(f *sendFlow, paths, available []*receivePath, ready m
 	if at <= ts+.000001 {
 		return f.pin, 0
 	}
-	if at-ts > pinSpillWait && len(available) > 0 {
+	if len(available) > 0 && (at-ts > pinSpillWait || s.backlog >= pinBacklogSpill) {
 		s.stats.PinSpills++
 		return available[0], 0
 	}
