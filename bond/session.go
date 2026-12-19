@@ -144,7 +144,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	transmit, _ := NewTransmitQueue(sender, 4096, 8*1024*1024)
 	transmit.EnableCoDel(options.CoDel)
 	transmit.SetQoS(qos)
-	inject, _ := NewInjectionQueue(1024, 4*1024*1024)
+	inject, _ := NewInjectionQueue(4096, 4*1024*1024)
 	sess := &Session{Receiver: r, Sender: sender, Transmit: transmit, Inject: inject, classifier: classifier, qos: qos, options: options}
 	return sess, nil
 }

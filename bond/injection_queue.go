@@ -9,6 +9,11 @@ import (
 var ErrWouldBlock = errors.New("packet device temporarily unavailable")
 var ErrPacketRejected = errors.New("packet device rejected datagram")
 
+// injectBulkClassFloor is the minimum per-class packet limit for bulk traffic on the inject side, the same floor the transmit
+// queue has (bulkClassFloor): a reorder hold releases a round trip of packets at once, and a 256-packet class cap rejects the
+// burst, which TCP reads as loss.
+const injectBulkClassFloor = 2048
+
 type InjectionStats struct {
 	Admitted, Written, WrittenBytes, Expired, Rejected, EvictedBulk, WriteRejected, PeerResetDropped uint64
 	QueuedPackets, QueuedBytes, PeakPackets                                                          int
@@ -48,6 +53,9 @@ func (q *InjectionQueue) Enqueue(p QueuedPacket) bool {
 	if IsTCPControl(p.Payload) {
 		p.Priority = true
 		p.ClassCapacity = 0
+	}
+	if limit := p.ClassCapacity; limit > 0 && !p.Priority && limit < injectBulkClassFloor {
+		p.ClassCapacity = injectBulkClassFloor
 	}
 	if p.Tag > 63 || len(p.Payload) > q.byteLimit || p.Expires.IsZero() || (p.ClassCapacity > 0 && q.classes[p.Tag] >= p.ClassCapacity) {
 		q.stats.Rejected++
