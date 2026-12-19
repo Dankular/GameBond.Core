@@ -24,7 +24,7 @@ func (r *Receiver) freshPath(local int, endpoint netip.AddrPort, now time.Time) 
 	if _, err := rand.Read(epoch[:]); err != nil {
 		return nil, err
 	}
-	p := &receivePath{local: local, endpoint: endpoint, txEpoch: binary.BigEndian.Uint64(epoch[:]), last: now, ecnLocal: r.ecnLocal[local]}
+	p := &receivePath{local: local, endpoint: endpoint, txEpoch: uint64(binary.BigEndian.Uint32(epoch[:4])), last: now, ecnLocal: r.ecnLocal[local]}
 	p.budget, _ = NewBudget(r.initialRate, r.maxRate)
 	p.budget.UseLiveLimits()
 	p.budget.delayControl = r.delayControl
@@ -135,6 +135,7 @@ func (r *Receiver) adoptClientPeer(peer [16]byte, sequence uint64, now time.Time
 		if p.policy != nil { // keep the configured policy; it must be confirmed again
 			fresh.policy, fresh.policyRevision = p.policy, p.policyRevision
 			fresh.pacer = p.pacer
+			fresh.budget.SeedFromPolicy(p.policy.UploadMbps, r.policySeed)
 		}
 		*p = *fresh // in place: callers and the sender keep valid path pointers
 	}
@@ -166,6 +167,7 @@ func (r *Receiver) SetClientLinkPolicies(policies []PathPolicy, now time.Time) e
 		p.policy, p.policyRevision = &policy, r.policyRevisionClient
 		p.policyConfirmed, p.policySent = false, time.Time{}
 		p.pacer.SetRate(policy.UploadMbps, timestamp)
+		p.budget.SeedFromPolicy(policy.UploadMbps, r.policySeed)
 	}
 	return nil
 }
@@ -212,6 +214,7 @@ func (r *Receiver) RebindClientPath(local int, now time.Time, parked bool) error
 		policy := *old.policy
 		fresh.policy, fresh.policyRevision = &policy, r.policyRevisionClient
 		fresh.pacer.SetRate(policy.UploadMbps, r.seconds(now))
+		fresh.budget.SeedFromPolicy(policy.UploadMbps, r.policySeed)
 	}
 	for token, probe := range r.probes {
 		if probe.path == old {

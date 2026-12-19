@@ -97,7 +97,7 @@ type Sender struct {
 	heatAt            time.Time
 	strictDuplication bool
 	// compact sends payload frames in the 30-byte wire form (codec_compact.go); receivers always accept both.
-	compact bool
+	compact           bool
 	burst             burstModel      // how losses cluster (burstmodel.go)
 	deferred          []deferredFrame // staggered parity rows waiting for their time
 	lru               list.List
@@ -117,6 +117,7 @@ type Sender struct {
 	repairTokens      float64
 	repairTokensAt    time.Time
 	failover          bool
+	repairFastDup     bool
 	pinning           bool
 	stripeMbps        float64
 	calmUntil         time.Time
@@ -128,7 +129,7 @@ type Sender struct {
 	lane              *receivePath
 	laneSince         time.Time
 	laneFullAt        map[*receivePath]time.Time
-	labMode           bool        // preserve modeled path loss and delay instead of adaptively masking them
+	labMode           bool // preserve modeled path loss and delay instead of adaptively masking them
 	stripeBeforeLab   float64
 	failoverBeforeLab bool
 	lossTracking      bool
@@ -393,7 +394,7 @@ func (s *Sender) writeFrame(d Datagram, p *receivePath, now time.Time, writer Da
 			p.pacer.Sent(len(wire.Frame)+28, timestamp)
 		}
 		kind := d.Frame[36]
-		if kind != Data && kind != Striped {
+		if kind != Data && kind != Striped && kind != StripedShort {
 			p.budget.UnpacedSent(len(d.Frame), timestamp, true)
 		}
 		if kind == Probe {
@@ -825,15 +826,9 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 	}
 	s.availScratch = available
 	for _, p := range available {
-		if cap(s.bodyScratch) < 24+len(payload) {
-			s.bodyScratch = make([]byte, 24+len(payload))
-		}
-		body := s.bodyScratch[:24+len(payload)] // sealed into a new frame: not retained
-		binary.BigEndian.PutUint64(body, f.id)
-		binary.BigEndian.PutUint64(body[8:], f.number)
-		binary.BigEndian.PutUint64(body[16:], p.txEpoch)
-		copy(body[24:], payload)
-		frame, err := s.r.codec.Encode(Striped, body)
+		var frame []byte
+		var err error
+		frame, s.bodyScratch, err = s.stripedFrame(p, f.id, f.number, payload, s.bodyScratch)
 		if err != nil {
 			return false, now, err
 		}
@@ -876,6 +871,10 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 // SetStrictDuplication makes duplicated bulk wait for its second copy to fit instead of falling
 // back to parity: delivery then caps at the slower line, with every packet fully duplicated.
 func (s *Sender) SetStrictDuplication(on bool) { s.strictDuplication = on }
+
+// SetRepairFastDup sends each repair request twice on the fastest line and each repair resend twice on its line, so
+// one lost request or resend does not cost the held flow another round trip. It costs about the loss rate in extra bytes.
+func (s *Sender) SetRepairFastDup(on bool) { s.repairFastDup = on }
 
 // SetCompactFrames sends payload-kind frames in the compact wire form. Enable it only once every peer runs a build
 // whose receiver expands compact frames.
@@ -982,11 +981,39 @@ func mtuStats(p *receivePath) *MTUStats {
 }
 
 func isPayloadKind(frame []byte) bool {
-	return len(frame) > 36 && (frame[36] == Data || frame[36] == DataCopy || frame[36] == Striped || frame[36] == Parity || frame[36] == ParityRS)
+	return len(frame) > 36 && (frame[36] == Data || frame[36] == DataCopy || frame[36] == Striped || frame[36] == StripedShort || frame[36] == Parity || frame[36] == ParityRS)
 }
 
 // arrivalGap is how much sooner one path must deliver before it overrides the fair
 // split: more than the paths' jitter and a floor, so near-equal links still share.
 func arrivalGap(a, b *receivePath) float64 {
 	return math.Max(.02, 4*math.Max(a.jitter, b.jitter))
+}
+
+// stripedFrame seals one striped payload for target. The body is built in scratch (grown as needed and returned,
+// since the sealed frame does not retain it): the 16-byte StripedShort header when the peer advertised it and the flow
+// number and path epoch fit 32 bits, the 24-byte Striped header otherwise.
+func (s *Sender) stripedFrame(target *receivePath, flow, number uint64, payload, scratch []byte) ([]byte, []byte, error) {
+	short := s.r.shortStripedTo(target) && number <= math.MaxUint32 && target.txEpoch <= math.MaxUint32
+	head := 24
+	if short {
+		head = 16
+	}
+	if cap(scratch) < head+len(payload) {
+		scratch = make([]byte, head+len(payload))
+	}
+	body := scratch[:head+len(payload)]
+	binary.BigEndian.PutUint64(body, flow)
+	kind := Striped
+	if short {
+		binary.BigEndian.PutUint32(body[8:], uint32(target.txEpoch))
+		binary.BigEndian.PutUint32(body[12:], uint32(number))
+		kind = StripedShort
+	} else {
+		binary.BigEndian.PutUint64(body[8:], number)
+		binary.BigEndian.PutUint64(body[16:], target.txEpoch)
+	}
+	copy(body[head:], payload)
+	frame, err := s.r.codec.Encode(kind, body)
+	return frame, scratch, err
 }

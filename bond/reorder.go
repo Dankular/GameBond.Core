@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"errors"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -93,7 +94,123 @@ type orderedFlow struct {
 	pending  map[uint64]heldPacket
 	numbers  sequenceHeap
 	lru      *list.Element
+	// lines is, per line this flow's packets have arrived on, the highest number seen there and when. Each line
+	// delivers in send order, so a line that has gone well past a missing number without it will never bring it.
+	lines []lineMark
+	// goneAt is expected+1 when every active line has passed the number the flow is waiting for: it will not arrive by
+	// itself, so a repair is asked for at once and the flow waits out the repair's round trip instead of the timer.
+	goneAt uint64
+	// laterScanAt throttles Missing's look at the holes behind the first one.
+	laterScanAt time.Time
+	born        time.Time
 }
+
+// lineMark is the highest flow number seen on one line and when it was last heard from.
+type lineMark struct {
+	key PathKey
+	max uint64
+	at  time.Time
+}
+
+const (
+	// laterScanEvery bounds how often Missing sorts a flow's held numbers to look for holes behind the first.
+	laterScanEvery = 2 * time.Millisecond
+	// evidenceSlack is how many numbers past a missing one a line must have delivered before that line is taken to
+	// have lost it. The two copies of a packet leave a few packets apart, so a line can legitimately deliver a few
+	// later numbers first.
+	evidenceSlack = 8
+	// lineActive is how long a line may be silent for a flow and still be expected to carry its packets.
+	lineActive = 250 * time.Millisecond
+)
+
+// pruneAfter is how long a line may be silent before its entry is dropped. A peer whose source port changes (NAT rebind,
+// roaming) adds a key each time, so the tables would otherwise grow for the life of the session.
+const pruneAfter = 4 * lineActive
+
+func (f *orderedFlow) noteLine(key PathKey, number uint64, now time.Time) {
+	if len(f.lines) >= 8 {
+		kept := f.lines[:0]
+		for _, l := range f.lines {
+			if now.Sub(l.at) < pruneAfter || l.key == key {
+				kept = append(kept, l)
+			}
+		}
+		f.lines = kept
+	}
+	for i := range f.lines {
+		if f.lines[i].key == key {
+			if number > f.lines[i].max {
+				f.lines[i].max = number
+			}
+			f.lines[i].at = now
+			return
+		}
+	}
+	f.lines = append(f.lines, lineMark{key, number, now})
+}
+
+// multiLine reports whether packets should be expected on two or more lines: the receiver has that many ready, or that many
+// have been heard from recently.
+func (r *Reorder) multiLine(now time.Time) bool {
+	return r.expectedLines >= 2 || r.lineActiveNow(now) >= 2
+}
+
+// lineActiveNow is how many lines have carried any flow recently (see Reorder.lineSeen).
+func (r *Reorder) lineActiveNow(now time.Time) int {
+	n := 0
+	for _, at := range r.lineSeen {
+		if now.Sub(at) < lineActive {
+			n++
+		}
+	}
+	return n
+}
+
+// goneLimit is the verdict "this number can no longer arrive by itself" for every number of the flow at once: numbers below
+// the returned limit have been passed by every line that is carrying traffic by at least evidenceSlack. A line that has
+// carried other flows but has not delivered for this flow since its current burst began (the flow is new, or came back after
+// an idle spell) still owes the number for lineActive, so the opening packets of a burst are covered too: their twins are
+// still in flight. ok is false while such a line is owed.
+func (r *Reorder) goneLimit(f *orderedFlow, now time.Time) (limit uint64, ok bool) {
+	if r.expectedLines > r.lineActiveNow(now) && now.Sub(f.born) < lineActive {
+		return 0, false // a ready line has not delivered anything yet: its copies are still in flight
+	}
+	low := uint64(math.MaxUint64)
+	for key, at := range r.lineSeen {
+		if now.Sub(at) >= lineActive {
+			continue
+		}
+		mark := -1
+		for i := range f.lines {
+			if f.lines[i].key == key {
+				mark = i
+			}
+		}
+		if mark < 0 || f.lines[mark].at.Before(f.born) || now.Sub(f.lines[mark].at) >= lineActive {
+			if now.Sub(f.born) < lineActive {
+				return 0, false
+			}
+			continue
+		}
+		if f.lines[mark].max < low {
+			low = f.lines[mark].max
+		}
+	}
+	if low == math.MaxUint64 {
+		return math.MaxUint64, true
+	}
+	if low < evidenceSlack {
+		return 0, true
+	}
+	return low - evidenceSlack + 1, true
+}
+
+// settled reports whether the number the flow is waiting for can no longer arrive: see goneLimit.
+func (r *Reorder) settled(f *orderedFlow, now time.Time) bool {
+	limit, ok := r.goneLimit(f, now)
+	return ok && limit > f.expected
+}
+
 type ReorderConfig struct {
 	MaxFlows, MaxPackets, MaxBytes int
 	Timeout, Idle                  time.Duration
@@ -157,7 +274,26 @@ type Reorder struct {
 	// charged a phantom hole. Kept out of ReorderStats on purpose: that struct is part of the peer-to-peer
 	// recovery snapshot, and this is a local diagnostic.
 	rebased uint64
+	// evidence holds a TCP packet that arrives ahead of a hole while the flow runs on two or more lines, and releases
+	// it as soon as the lines show the missing packet is gone, instead of delivering on first arrival.
+	evidence        bool
+	evidenceFlushes uint64
+	// lineSeen is when each line last carried a packet of any flow. A new flow inherits it, so its opening packets are
+	// held for the other line's copy too instead of only once that line has delivered for the flow.
+	lineSeen map[PathKey]time.Time
+	// expectedLines is how many lines the receiver has ready. Before the slower line's first packet arrives lineSeen knows
+	// only the fast line; without this the start of a session would be taken for a single-line flow.
+	expectedLines int
 }
+
+// SetEvidenceHold turns the evidence-based TCP hold on or off. It only applies to packets pushed with PushVia.
+func (r *Reorder) SetEvidenceHold(on bool) { r.evidence = on }
+
+// SetExpectedLines tells the reorder buffer how many lines are ready, including ones that have not yet delivered anything.
+func (r *Reorder) SetExpectedLines(n int) { r.expectedLines = n }
+
+// EvidenceFlushes is how many holes were found lost on every active line (and asked for from the repair cache at once).
+func (r *Reorder) EvidenceFlushes() uint64 { return r.evidenceFlushes }
 
 // RebasedFlows is how many returning flows were started at their first packet (see orderedFlow.fresh).
 func (r *Reorder) RebasedFlows() uint64 { return r.rebased }
@@ -319,13 +455,56 @@ func (r *Reorder) due(now time.Time, out *[][]byte) {
 	}
 }
 func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byte {
+	return r.push(id, number, payload, now, false)
+}
+
+// PushVia is Push for a packet that arrived on the line key. The line is remembered so a hole can be released the
+// moment the line its twin would come on has moved past it.
+func (r *Reorder) PushVia(id, number uint64, payload []byte, now time.Time, key PathKey) [][]byte {
+	if !r.evidence {
+		return r.push(id, number, payload, now, false)
+	}
+	if r.lineSeen == nil {
+		r.lineSeen = make(map[PathKey]time.Time, 4)
+	}
+	if len(r.lineSeen) >= 8 {
+		for k, at := range r.lineSeen {
+			if now.Sub(at) >= pruneAfter && k != key {
+				delete(r.lineSeen, k)
+			}
+		}
+	}
+	r.lineSeen[key] = now
+	f := r.flows[id]
+	if f != nil && now.Sub(f.last) >= lineActive {
+		f.born = now // back after an idle spell: a new burst, whose twins are still in flight
+	}
+	if f == nil {
+		out := r.push(id, number, payload, now, true)
+		if f = r.flows[id]; f != nil {
+			f.noteLine(key, number, now)
+		}
+		return out
+	}
+	f.noteLine(key, number, now)
+	out := r.push(id, number, payload, now, true)
+	if f = r.flows[id]; f != nil {
+		if len(f.numbers) > 0 && f.numbers[0] != f.expected && r.settled(f, now) && f.goneAt != f.expected+1 {
+			f.goneAt = f.expected + 1
+			r.evidenceFlushes++
+		}
+	}
+	return out
+}
+
+func (r *Reorder) push(id, number uint64, payload []byte, now time.Time, viaLine bool) [][]byte {
 	r.expire(now)
 	f := r.flows[id]
 	if f == nil {
 		if len(r.flows) >= r.config.MaxFlows {
 			r.remove(r.lru.Front().Value.(*orderedFlow), false)
 		}
-		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}, fresh: true}
+		f = &orderedFlow{id: id, pending: make(map[uint64]heldPacket), seen: ReplayWindow{width: flowReplayWidth}, fresh: true, born: now}
 		f.lru = r.lru.PushBack(f)
 		r.flows[id] = f
 	}
@@ -354,6 +533,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 			out = append(out, payload)
 			r.stats.Delivered++
 			r.stats.Late++
+			noteLateDist(f.expected - number)
 			switch ipProto(payload) {
 			case 6:
 				r.stats.LateTCP++
@@ -368,7 +548,7 @@ func (r *Reorder) Push(id, number uint64, payload []byte, now time.Time) [][]byt
 		r.stats.Delivered++
 		r.advance(f, number)
 		r.drain(f, &out)
-	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6) {
+	} else if r.config.Timeout == 0 || len(payload) > r.config.MaxBytes || (r.config.FirstArrivalUDP && ipProto(payload) == 17) || (r.config.FirstArrivalTCP && ipProto(payload) == 6 && !(viaLine && r.evidence && r.multiLine(now))) {
 		for len(f.numbers) > 0 && f.numbers[0] < number {
 			r.flush(f, &out, true)
 		}
@@ -465,7 +645,25 @@ func (r *Reorder) Missing(now time.Time, delay time.Duration, limit int, predica
 			r.closeIfIdle(f)
 			continue
 		}
-		if len(f.numbers) == 0 || now.Before(f.deadline.Add(delay-r.config.Timeout)) || (predicate != nil && !predicate(f.pending[f.numbers[0]].payload)) {
+		if r.evidence && len(f.numbers) >= 2 && now.Sub(f.laterScanAt) >= laterScanEvery && (predicate == nil || predicate(f.pending[f.numbers[0]].payload)) {
+			// Holes behind the first one are judged on their own. Otherwise a second double-lost number that opens while
+			// the first is being repaired is only asked for once the first is back, and its own repair then arrives after
+			// the hold deadline.
+			f.laterScanAt = now
+			if gl, ok := r.goneLimit(f, now); ok && gl > f.numbers[0] {
+				sorted := append([]uint64(nil), f.numbers...)
+				slices.Sort(sorted)
+				for a := 0; a+1 < len(sorted) && len(out) < limit; a++ {
+					for n := sorted[a] + 1; n < sorted[a+1] && n < gl && len(out) < limit; n++ {
+						if f.seen.Check(n) == ReplayNew {
+							out = append(out, MissingPacket{f.id, n})
+						}
+					}
+				}
+			}
+		}
+		gone := f.goneAt != 0 && f.goneAt == f.expected+1
+		if len(f.numbers) == 0 || (!gone && now.Before(f.deadline.Add(delay-r.config.Timeout))) || (predicate != nil && !predicate(f.pending[f.numbers[0]].payload)) {
 			continue
 		}
 		for n := f.expected; n < f.numbers[0] && len(out) < limit; n++ {

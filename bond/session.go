@@ -51,6 +51,17 @@ type SessionOptions struct {
 	// StrictDuplication holds a duplicated bulk packet until its second copy fits on another line, so no packet leaves on a
 	// single line (a lone copy on the slower line arrives late and reads as loss to TCP). Off by default.
 	StrictDuplication bool
+
+	// EvidenceHold makes TCP wait behind a hole for its twin on the other line and release it as soon as every active
+	// line has delivered past the missing number, instead of delivering on first arrival (which reads as loss to TCP
+	// when a copy is lost). Needs two or more lines and duplication; off by default.
+	EvidenceHold bool
+	// PolicySeed starts each path budget at this fraction of its policy rate (0 = off).
+	PolicySeed float64
+	// RepairFastDup sends each repair request and resend twice (see Sender.SetRepairFastDup).
+	RepairFastDup bool
+	// ShortStriped advertises the 16-byte striped header; it is used once the peer advertises it too (receivers always accept it).
+	ShortStriped bool
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -122,6 +133,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.SetStripeAbove(options.StripeAbove)
 	sender.SetFastLane(options.FastLaneAbove)
 	sender.SetStrictDuplication(options.StrictDuplication)
+	sender.SetRepairFastDup(options.RepairFastDup)
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)
@@ -129,6 +141,9 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	if options.LabMode {
 		r.SetLabMode(true)
 	}
+	r.SetEvidenceHold(options.EvidenceHold)
+	r.SetPolicySeed(options.PolicySeed)
+	r.SetShortStriped(options.ShortStriped)
 	sender.EnableDelayControl(options.DelayControl)
 	sender.SetDelayAssertive(options.DelayAssertive)
 	classifier, err := NewClassifier(options.Policies, options.GamePorts, options.QoS)

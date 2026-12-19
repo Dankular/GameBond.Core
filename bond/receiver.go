@@ -122,6 +122,7 @@ type receivePath struct {
 	mtu                              *DPLPMTUD
 	mtuAcks, mtuSkips                uint64
 	ecnLocal, ecnPeer                bool
+	shortPeer                        bool // the peer advertised StripedShort support (version exchange)
 	versionAsked                     time.Time
 	suspect                          bool
 	bfd                              bfdState
@@ -177,6 +178,13 @@ type Receiver struct {
 	lastProbe            time.Time
 	probes               map[[24]byte]pendingProbe
 	reorderBase          time.Duration
+	// evidenceHold makes TCP wait behind a hole for its twin on the other line, releasing it once every active line has
+	// moved past the missing number (see Reorder.PushVia). Off by default.
+	evidenceHold bool
+	shortStriped bool // advertise StripedShort to the peer and send it once the peer advertises it (always accepted on receive)
+	// policySeed (0 = off) starts each path budget at this fraction of its configured policy rate instead of the global
+	// initial rate, so the startup ramp is not paced at 1 Mbit/s while TCP probes. Needs accurate policies.
+	policySeed           float64
 	expected             []PathKey // see expectedCopyPaths
 	expectedAt           time.Time
 	mtuDiscovery         bool
@@ -468,6 +476,15 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	}
 	h := packet.Header
 	payload := packet.Payload
+	if h.Kind == StripedShort {
+		// Rebuild the canonical Striped payload so everything below sees one format.
+		full, ok := expandStripedShort(payload)
+		if !ok {
+			r.stats.Malformed++
+			return out, nil
+		}
+		h.Kind, payload = Striped, full
+	}
 	if r.role == "client" && r.paths[key] == nil {
 		r.stats.Malformed++ // configured peer only, as in the Python client
 		r.stats.MalformedUnknownPath++
@@ -727,6 +744,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			p.policyRevision = revision
 			r.policyEnabled = true
 			p.pacer.SetRate(policy.DownloadMbps, timestamp)
+			p.budget.SeedFromPolicy(policy.DownloadMbps, r.policySeed)
 		}
 		ack := make([]byte, 32)
 		binary.BigEndian.PutUint64(ack, p.policyRevision)
@@ -739,7 +757,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			r.stats.Malformed++
 			break
 		}
-		r.peerVersion, p.ecnPeer = parseVersionRequest(payload)
+		r.peerVersion, p.ecnPeer, p.shortPeer = parseVersionRequest(payload)
 		if p.ecnPeer {
 			r.stats.ECNCapabilityReceived++
 		}
@@ -752,7 +770,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			r.stats.Malformed++
 			break
 		}
-		r.peerVersion, r.peerState, p.ecnPeer = parseVersionInfo(payload)
+		r.peerVersion, r.peerState, p.ecnPeer, p.shortPeer = parseVersionInfo(payload)
 		if p.ecnPeer {
 			r.stats.ECNCapabilityReceived++
 		}
@@ -820,7 +838,9 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		if r.arrived != nil {
 			r.arrived(MissingPacket{flow, number}, now)
 		}
-		out.Deliver = r.reorder.Push(flow, number, payload[24:], now)
+		r.reorder.SetEvidenceHold(r.evidenceHold)
+		r.reorder.SetExpectedLines(len(r.expectedCopyPaths(now)))
+		out.Deliver = r.reorder.PushVia(flow, number, payload[24:], now, PathKey{local, endpoint})
 		r.accountArrival(p, flow, number, r.reorder.stats.Duplicates != duplicates, now)
 		for _, hit := range r.fecData(flow, number, payload[24:], now) {
 			out.Deliver = append(out.Deliver, r.reorder.Push(hit.flow, hit.number, hit.payload, now)...)
@@ -1397,4 +1417,31 @@ func (r *Receiver) pruneStalePaths(now time.Time) {
 			r.stats.StalePathsPruned++
 		}
 	}
+}
+
+// SetEvidenceHold turns the evidence-based TCP hold on or off.
+func (r *Receiver) SetEvidenceHold(on bool) { r.evidenceHold = on }
+
+// SetShortStriped advertises the 16-byte striped header to the peer. Receivers always accept it.
+func (r *Receiver) SetShortStriped(on bool) { r.shortStriped = on }
+
+func (r *Receiver) shortStripedTo(p *receivePath) bool {
+	return r.shortStriped && p != nil && p.shortPeer
+}
+
+// SetPolicySeed sets the startup budget seed as a fraction of each path's policy rate (0 = off, 0.5 recommended).
+func (r *Receiver) SetPolicySeed(frac float64) { r.policySeed = frac }
+
+// expandStripedShort rebuilds the 24-byte Striped payload (flow, number, epoch, packet) from a StripedShort one
+// (flow, epoch32, number32, packet).
+func expandStripedShort(payload []byte) ([]byte, bool) {
+	if len(payload) < 16 {
+		return nil, false
+	}
+	full := make([]byte, 24+len(payload)-16)
+	copy(full, payload[:8])
+	binary.BigEndian.PutUint64(full[8:], uint64(binary.BigEndian.Uint32(payload[12:16])))
+	binary.BigEndian.PutUint64(full[16:], uint64(binary.BigEndian.Uint32(payload[8:12])))
+	copy(full[24:], payload[16:])
+	return full, true
 }

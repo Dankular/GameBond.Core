@@ -158,12 +158,7 @@ func (s *Sender) duplicate(f *sendFlow, number uint64, payload []byte, used *rec
 
 // copyTo sends one extra full copy of a bulk packet to target.
 func (s *Sender) copyTo(f *sendFlow, number uint64, payload []byte, target *receivePath, now time.Time, writer DatagramWriter) bool {
-	body := make([]byte, 24+len(payload))
-	binary.BigEndian.PutUint64(body, f.id)
-	binary.BigEndian.PutUint64(body[8:], number)
-	binary.BigEndian.PutUint64(body[16:], target.txEpoch)
-	copy(body[24:], payload)
-	frame, err := s.r.codec.Encode(Striped, body)
+	frame, _, err := s.stripedFrame(target, f.id, number, payload, nil)
 	if err != nil {
 		return false
 	}

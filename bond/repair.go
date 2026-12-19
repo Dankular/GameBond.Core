@@ -104,6 +104,7 @@ func repairable(packet []byte) bool {
 	p, err := ParseIPv4(packet)
 	return err == nil && p.Protocol == 6 && !p.Fragmented
 }
+
 // cacheForBursts admits non-TCP payloads to the repair cache while losses come in bursts that
 // parity cannot cover. Small UDP (game, voice) is never kept: a late repair is no use to it and
 // the cache is for traffic that waits for the data. Cost is bounded by repairCacheMax.
@@ -130,7 +131,15 @@ func (s *Sender) cacheRepair(key MissingPacket, payload []byte, now time.Time, o
 		s.noteNotCached(key, now)
 		return
 	}
-	entry := &repairEntry{key: key, payload: append([]byte(nil), payload...), at: now, origin: origin, sent: 1, carried: []*receivePath{origin}}
+	// A duplicated packet reaches here once per line in the same call: the cached bytes are never modified, so the
+	// copies share one buffer instead of copying the payload for every line.
+	var kept []byte
+	if prev, ok := s.repairs[key]; ok && prev.at.Equal(now) && len(prev.payload) == len(payload) {
+		kept = prev.payload
+	} else {
+		kept = append([]byte(nil), payload...)
+	}
+	entry := &repairEntry{key: key, payload: kept, at: now, origin: origin, sent: 1, carried: []*receivePath{origin}}
 	entry.order = s.repairOrder.PushBack(entry)
 	s.repairs[key] = entry
 	for len(s.repairs) > repairCacheMax {
@@ -241,6 +250,12 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 					sent = true
 				}
 			}
+			if sent && s.repairFastDup {
+				// One more request on the fastest line: a lost request costs a whole round trip of the hold.
+				if frame, err := s.r.codec.Encode(Repair, body); err == nil {
+					s.written(Datagram{Endpoint: best.endpoint, Frame: frame, Local: best.local}, best, now, writer)
+				}
+			}
 			if sent {
 				asks++
 				if asked == nil {
@@ -308,12 +323,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].score < candidates[j].score })
 		priorOrigin := cached.origin // the path that carried (and lost) this packet last
 		target := candidates[0].p
-		body := make([]byte, 24+len(cached.payload))
-		binary.BigEndian.PutUint64(body, key.Flow)
-		binary.BigEndian.PutUint64(body[8:], key.Number)
-		binary.BigEndian.PutUint64(body[16:], target.txEpoch)
-		copy(body[24:], cached.payload)
-		frame, err := s.r.codec.Encode(Striped, body)
+		frame, _, err := s.stripedFrame(target, key.Flow, key.Number, cached.payload, nil)
 		if err != nil {
 			return err
 		}
@@ -348,12 +358,7 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 			}
 		}
 		if second != nil && s.takeRepairToken(now) {
-			body2 := make([]byte, 24+len(cached.payload))
-			binary.BigEndian.PutUint64(body2, key.Flow)
-			binary.BigEndian.PutUint64(body2[8:], key.Number)
-			binary.BigEndian.PutUint64(body2[16:], second.txEpoch)
-			copy(body2[24:], cached.payload)
-			if frame2, err := s.r.codec.Encode(Striped, body2); err != nil {
+			if frame2, _, err := s.stripedFrame(second, key.Flow, key.Number, cached.payload, nil); err != nil {
 				return err
 			} else if s.written(Datagram{Endpoint: second.endpoint, Frame: frame2, Local: second.local, TrafficClass: outerTrafficClassForPath(cached.payload, second)}, second, now, writer) {
 				sequence2 := binary.BigEndian.Uint64(frame2[37:])
@@ -367,6 +372,22 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 				s.stats.Copies++
 			} else {
 				s.repairTokens++ // the copy never left; refund its token
+			}
+		}
+		if s.repairFastDup && s.takeRepairToken(now) {
+			// A second resend on the same line: one lost resend would otherwise cost the hold another round trip.
+			if frame3, _, err := s.stripedFrame(target, key.Flow, key.Number, cached.payload, nil); err != nil {
+				return err
+			} else if s.written(Datagram{Endpoint: target.endpoint, Frame: frame3, Local: target.local, TrafficClass: outerTrafficClassForPath(cached.payload, target)}, target, now, writer) {
+				sequence3 := binary.BigEndian.Uint64(frame3[37:])
+				target.budget.Sent(sequence3, len(frame3), timestamp)
+				target.budget.Tag(sequence3, key)
+				cached.sent++
+				s.recoverySpent(target, size+28, now)
+				s.stats.RepairCopies++
+				s.stats.Copies++
+			} else {
+				s.repairTokens++
 			}
 		}
 	}

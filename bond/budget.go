@@ -121,6 +121,17 @@ func (b *Budget) UseLiveLimits() {
 	b.pendingCap, b.windowCap, b.credit = livePending, liveWindow, liveCredit
 }
 
+// SeedFromPolicy lifts a path still in its first startup from the global initial rate to frac times the
+// per-line policy rate. It never lowers the rate and does nothing once feedback has arrived or when frac is 0.
+func (b *Budget) SeedFromPolicy(mbps, frac float64) {
+	if frac <= 0 || !b.startup || b.hasAck || !finite(mbps) || mbps <= 0 {
+		return
+	}
+	if r := math.Min(mbps*frac, b.maximum) * 125000; r > b.rate {
+		b.rate = r
+	}
+}
+
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 func NewBudget(initial, maximum float64) (*Budget, error) {
 	if !finite(initial) || !finite(maximum) || initial <= 0 || initial > maximum {
