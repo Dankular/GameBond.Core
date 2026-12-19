@@ -179,7 +179,10 @@ type Receiver struct {
 	reorderBase          time.Duration
 	// evidenceHold makes TCP wait behind a hole for its twin on the other line, releasing it once every active line has
 	// moved past the missing number (see Reorder.PushVia). Off by default.
-	evidenceHold         bool
+	evidenceHold bool
+	// policySeed (0 = off) starts each path budget at this fraction of its configured policy rate instead of the global
+	// initial rate, so the startup ramp is not paced at 1 Mbit/s while TCP probes. Needs accurate policies.
+	policySeed           float64
 	expected             []PathKey // see expectedCopyPaths
 	expectedAt           time.Time
 	mtuDiscovery         bool
@@ -730,6 +733,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 			p.policyRevision = revision
 			r.policyEnabled = true
 			p.pacer.SetRate(policy.DownloadMbps, timestamp)
+			p.budget.SeedFromPolicy(policy.DownloadMbps, r.policySeed)
 		}
 		ack := make([]byte, 32)
 		binary.BigEndian.PutUint64(ack, p.policyRevision)
@@ -1406,3 +1410,6 @@ func (r *Receiver) pruneStalePaths(now time.Time) {
 
 // SetEvidenceHold turns the evidence-based TCP hold on or off.
 func (r *Receiver) SetEvidenceHold(on bool) { r.evidenceHold = on }
+
+// SetPolicySeed sets the startup budget seed as a fraction of each path's policy rate (0 = off, 0.5 recommended).
+func (r *Receiver) SetPolicySeed(frac float64) { r.policySeed = frac }

@@ -56,6 +56,8 @@ type SessionOptions struct {
 	// line has delivered past the missing number, instead of delivering on first arrival (which reads as loss to TCP
 	// when a copy is lost). Needs two or more lines and duplication; off by default.
 	EvidenceHold bool
+	// PolicySeed starts each path budget at this fraction of its policy rate (0 = off).
+	PolicySeed float64
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -135,6 +137,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 		r.SetLabMode(true)
 	}
 	r.SetEvidenceHold(options.EvidenceHold)
+	r.SetPolicySeed(options.PolicySeed)
 	sender.EnableDelayControl(options.DelayControl)
 	sender.SetDelayAssertive(options.DelayAssertive)
 	classifier, err := NewClassifier(options.Policies, options.GamePorts, options.QoS)
