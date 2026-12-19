@@ -62,15 +62,18 @@ type Budget struct {
 	srtt, rawSRTT, minRTT, rtoBackoff               float64
 	// Jitter-aware delay baseline (see BaseRTTWindow): rttVar is a mean deviation,
 	// baseCur/basePrev are the minima of the current and previous window.
-	rttVar, baseCur, basePrev, baseStarted                                              float64
-	hasBaseCur, hasBasePrev, hasBaseStarted                                             bool
-	hasMin, hasSent, hasAck                                                             bool
-	lastSent, lastAck                                                                   uint64
-	lastAckAt                                                                           float64 // time of the last accepted acknowledgement
-	ackGap                                                                              float64 // smoothed seconds between accepted acknowledgements (0: none yet)
-	lastSentAt                                                                          float64
-	pending                                                                             map[uint64]*list.Element
-	order                                                                               list.List
+	rttVar, baseCur, basePrev, baseStarted  float64
+	hasBaseCur, hasBasePrev, hasBaseStarted bool
+	hasMin, hasSent, hasAck                 bool
+	lastSent, lastAck                       uint64
+	lastAckAt                               float64 // time of the last accepted acknowledgement
+	ackGap                                  float64 // smoothed seconds between accepted acknowledgements (0: none yet)
+	lastSentAt                              float64
+	pending                                 map[uint64]*list.Element
+	order                                   list.List
+	// tailCur is the last entry TailLost passed: every entry up to it is overdue and already marked lost, so the next
+	// scan starts there instead of re-walking a dead path's whole backlog on every loop iteration.
+	tailCur                                                                             *list.Element
 	deliveryCounter, sentBytes, sentPackets, ackedPackets, expiredPackets, expiredBytes uint64
 	invalidACKs, untracked, rttSamples, backoffs, increases, timeoutBackoffs            uint64
 	priorityBytes, priorityPackets, controlBytes, controlPackets, debtSaturations       uint64
@@ -421,11 +424,16 @@ func (b *Budget) TailLost(now float64) []MissingPacket {
 	}
 	limit := b.rawSRTT + 2*b.rttVar + 1.5*gap
 	var lost []MissingPacket
-	for e := b.order.Front(); e != nil && len(lost) < tailProbeLimit; e = e.Next() {
+	start := b.tailCur
+	if start == nil {
+		start = b.order.Front()
+	}
+	for e := start; e != nil && len(lost) < tailProbeLimit; e = e.Next() {
 		p := e.Value.(budgetPending)
 		if now-p.at < limit {
 			break
 		}
+		b.tailCur = e // overdue, and lost once this pass is done with it
 		if p.lost {
 			continue
 		}
@@ -487,6 +495,9 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 			break
 		}
 		delete(b.pending, p.sequence)
+		if b.tailCur == entry {
+			b.tailCur = nil
+		}
 		b.order.Remove(entry)
 		if !p.copy {
 			b.inflight -= float64(p.size)
@@ -696,6 +707,9 @@ func (b *Budget) expire(now float64, measure bool) int {
 		p := entry.Value.(budgetPending)
 		if now < p.at+timeout {
 			break
+		}
+		if b.tailCur == entry {
+			b.tailCur = nil
 		}
 		b.order.Remove(entry)
 		delete(b.pending, p.sequence)
