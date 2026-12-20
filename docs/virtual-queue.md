@@ -83,7 +83,7 @@ whatever is queued on the old path is stranded. With reservations:
 - `Budget` (`budget.go`) already keeps `next` (the pacer's virtual send time) and `ReadyAt`: `V_i` is that
   clock, charged for redundancy copies as well as primaries.
 - `duplicate` / `copyTo` (`fec_send.go`) call the reservation before sending, instead of bypassing the gate.
-- `TransmitQueue` (`transmit_queue.go`) keeps its CoDel pacing; admission sits in front of it.
+- `TransmitQueue` (`transmit_queue.go`) paces and ages packets (no CoDel since 2026-12-19); admission sits in front of it.
 - Delay control (`measure`) is fed `w_i` and the measured queue, so a standing queue is acted on even when the
   path is below half its budget.
 

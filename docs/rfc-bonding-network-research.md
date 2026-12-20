@@ -1,6 +1,6 @@
 # RFC research for GameBond’s bonded transport
 
-**Reviewed:** 2026-11-15  
+**Reviewed:** 2026-11-15 (CoDel recommendations below predate its removal on 2026-12-19)  
 **Scope:** `GameBond.Core/bond`, its `stream` transport, and the Speedify native client that drives the UDP paths.
 
 ## Short recommendation
