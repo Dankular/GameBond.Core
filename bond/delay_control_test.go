@@ -192,3 +192,74 @@ func TestJitteryPathWithDeepQueueIsStillBloated(t *testing.T) {
 		t.Fatalf("a deep queue on a jittery line was not flagged: srtt %.3f var %.3f", b.srtt, b.rttVar)
 	}
 }
+
+// offeredRun drives a path whose configured rate is far above what is offered: it sends offeredMbps of traffic through a
+// rateMbps ceiling, with a standing queue of extra seconds on the round trip between from and until. The pacer's own
+// rate is returned along with the budget.
+// The queue is present while now is within (from, until) and, when capMbps is positive, only while the pacer allows more
+// than capMbps: a line that carries capMbps and buffers whatever is sent above it.
+func offeredRun(t *testing.T, offeredMbps, ceilingMbps, extra, from, until, end, capMbps float64) (*Budget, float64) {
+	t.Helper()
+	b, err := NewBudget(10, ceilingMbps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.delayControl, b.delayAssertive = true, true
+	b.rate, b.startup = ceilingMbps*125000, true
+	type inflight struct {
+		seq   uint64
+		ackAt float64
+		size  int
+	}
+	var queue []inflight
+	var seq, delivered uint64
+	const size = 1400
+	now, lowest := 0.0, b.rate
+	for now < end {
+		now += float64(size+28) / (offeredMbps * 125000)
+		seq++
+		if ok, _ := b.Sent(seq, size, now); ok {
+			rtt := .030
+			if now > from && now < until && (capMbps <= 0 || b.rate > capMbps*125000) {
+				rtt += extra
+			}
+			queue = append(queue, inflight{seq, now + rtt, size})
+		}
+		for len(queue) > 0 && queue[0].ackAt <= now {
+			p := queue[0]
+			queue = queue[1:]
+			delivered += uint64(p.size)
+			b.Acknowledge(p.seq, delivered, p.ackAt, 0)
+		}
+		if now > from && b.rate < lowest {
+			lowest = b.rate
+		}
+	}
+	return b, lowest
+}
+
+// The exit's case: 45 Mbit/s offered through a 140 Mbit/s ceiling with a 100 ms standing queue (the exit's own numbers:
+// app_limited, no delay samples, still in startup, no cut). The first cut must come within a second of the queue and
+// take the rate well below the ceiling.
+func TestStandingQueueBelowTheCeilingCutsTheRate(t *testing.T) {
+	b, lowest := offeredRun(t, 45, 140, .100, 2, 1e9, 14, 60)
+	if b.delayBackoffs == 0 {
+		t.Fatalf("a 100 ms standing queue under a 140 Mbit/s ceiling never cut the rate: %v", b.Stats())
+	}
+	// The line carries 60 Mbit/s and buffers anything above it: the rate must settle near what is carried, not near the
+	// ceiling, and must not collapse below what is being delivered.
+	if b.rate > 75*125000 {
+		t.Fatalf("rate still %.0f Mbit/s of a 140 ceiling for 45 offered (line carries 60)", b.rate/125000)
+	}
+	if lowest < 45*125000 {
+		t.Fatalf("rate fell to %.1f Mbit/s, below the 45 Mbit/s being delivered", lowest/125000)
+	}
+}
+
+// Sparse traffic with a deep queue is not ours to fix: a few Mbit/s must not be throttled.
+func TestStandingQueueUnderSparseOwnLoadIsLeftAlone(t *testing.T) {
+	b, _ := offeredRun(t, 1, 140, .100, 2, 1e9, 12, 0)
+	if b.delayBackoffs != 0 {
+		t.Fatalf("1 Mbit/s of traffic was throttled for a queue it did not build: %d backoffs", b.delayBackoffs)
+	}
+}

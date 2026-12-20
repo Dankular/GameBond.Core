@@ -60,6 +60,23 @@ const (
 	bloatedHold  = 1.0
 )
 
+// Rate cut for a line buried in a queue while the pacer sits far below its ceiling. Utilization is measured against the
+// configured rate, which is a ceiling and not a measurement: a line that carries 45 Mbit/s of a 140 Mbit/s ceiling reads
+// as "app-limited" however deep its queue is, so delay control never ran and the queue stood at 95-174 ms (exit
+// 2026-12-20, 0 delay samples, still in startup). When the line is flagged bloated and this path's own traffic is a real
+// share of it (bloatOwnLoad, bytes/s of delivery), the rate comes down 10% per two round trips to bloatHeadroom times
+// what the line is delivering, and no lower: the cut never throttles supply the line is already carrying, it only
+// takes away the burst allowance that fills the buffer. Growth is unchanged, so a path that is offered more climbs back.
+//
+// The queue that triggers it is standingQueue over the base RTT and two RTT deviations, held for standingHold: lower than
+// the bloat guard's, because a copy is worth keeping off a line at 150 ms but the rate is worth trimming at 60.
+const (
+	bloatOwnLoad  = 250000 // 2 Mbit/s: below this the queue is someone else's
+	bloatHeadroom = 1.25
+	standingQueue = .06
+	standingHold  = .5
+)
+
 // Bloated reports whether this path has a standing queue so deep that a redundancy copy sent into it would arrive
 // far too late to protect anything, while adding to the queue that is delaying everything else on the line.
 func (b *Budget) Bloated(now float64) bool { return b.bloatUntil > now }
@@ -112,6 +129,7 @@ type Budget struct {
 	bloatUntil float64
 	delayAbove                                                                  bool
 	delayControl                                                                bool
+	standingUntil                                                               float64 // a queue past standingQueue was seen until then
 	// delayAssertive also cuts the rate on a modest standing queue while the
 	// path carries real traffic (>= half the rate). Plain delay control waits for
 	// 25 ms of queue and a saturated rate, which a TCP-limited download never
@@ -592,6 +610,9 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 	if b.srtt-base > math.Max(bloatedQueue, 3*math.Max(delayFloor, base*.5)) {
 		b.bloatUntil = now + bloatedHold
 	}
+	if b.srtt-base > math.Max(standingQueue, 2*b.rttVar) {
+		b.standingUntil = now + standingHold
+	}
 	if busy && math.Max(0, b.srtt-base) > queueThreshold {
 		if !b.delayAbove {
 			b.delayAbove, b.delayAboveSince = true, now
@@ -637,10 +658,15 @@ func (b *Budget) reduceForDelay(now float64) {
 	if now-b.lastBackoff < math.Max(.25, 2*b.srtt) {
 		return
 	}
+	prior := b.rate
 	// A fixed 10% cut, not "just under what was delivered": delivery is measured under
 	// the very throttling being applied (and on TCP it is capped by earlier drops), so
 	// following it down is a ratchet that pins the rate near whatever was last achieved.
 	b.rate = math.Max(b.minimum, b.rate*.9)
+	if b.appLimited && b.deliveryRate > 0 {
+		// Cutting because of the standing queue while far below the ceiling: stay above what the line delivers.
+		b.rate = math.Max(b.rate, math.Min(prior, b.deliveryRate*bloatHeadroom))
+	}
 	b.lastBackoff = now
 	b.delayBackoffs++
 	b.startup = false
@@ -712,6 +738,8 @@ func (b *Budget) measure(now float64) {
 		b.reduce(now)
 		b.congestionEpochs = 0
 	} else if b.delayControl && b.delayAbove && now-b.delayAboveSince >= delayPersistence && (!b.appLimited || (b.delayAssertive && utilization >= .5)) {
+		b.reduceForDelay(now)
+	} else if b.delayControl && b.appLimited && b.standingUntil > now && b.deliveryRate >= bloatOwnLoad && b.rate > b.deliveryRate*bloatHeadroom {
 		b.reduceForDelay(now)
 	}
 	// A path that mostly carries redundancy copies charges them as unpaced wire, which
