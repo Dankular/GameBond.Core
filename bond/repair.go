@@ -321,6 +321,13 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 			break
 		}
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].score < candidates[j].score })
+		everyLineDown := true
+		for _, c := range candidates {
+			if !c.p.bfdDown() {
+				everyLineDown = false
+				break
+			}
+		}
 		priorOrigin := cached.origin // the path that carried (and lost) this packet last
 		target := candidates[0].p
 		frame, _, err := s.stripedFrame(target, key.Flow, key.Number, cached.payload, nil)
@@ -335,7 +342,13 @@ func (s *Sender) Maintenance(now time.Time, writer DatagramWriter) error {
 		target.budget.Sent(sequence, len(frame), timestamp)
 		target.budget.Tag(sequence, key)
 		cached.sent++
-		cached.attempts++
+		if everyLineDown {
+			// Sent, because sending and hoping beats silence, but no line was up to carry it: this was not a real attempt, and
+			// counting it would use up all eight during one full outage on packets that never had a chance.
+			s.stats.RepairAttemptsRefunded++
+		} else {
+			cached.attempts++
+		}
 		cached.origin = target
 		cached.carry(target)
 		s.recoverySpent(target, size+28, now)

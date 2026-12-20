@@ -38,10 +38,14 @@ const (
 	OutageComponentDown  = "component_down"  // a driver, adapter or capture process failed
 	OutageComponentUp    = "component_up"    // it recovered
 	OutageComponentError = "component_error" // its error or discard counters grew
+
+	// What the operating system itself logged about an adapter (Source names it, Note says what). Kept apart from the link
+	// events so a burst of them cannot push link failures out of the status window.
+	OutageAdapterEvent = "adapter_event"
 )
 
 var outageKinds = []string{OutageLinkDown, OutageLinkUp, OutageLinkLost, OutageLinkReady, OutageNoLinks, OutageLinksRestored,
-	OutageComponentDown, OutageComponentUp, OutageComponentError}
+	OutageComponentDown, OutageComponentUp, OutageComponentError, OutageAdapterEvent}
 
 func kindID(k string) uint8 {
 	for i, n := range outageKinds {
@@ -247,6 +251,13 @@ func (j *OutageJournal) ComponentError(now time.Time, source, note string) {
 	j.add(OutageEvent{AtMS: now.UnixMilli(), Slot: -1, Source: source, Kind: OutageComponentError, Note: note})
 }
 
+// AdapterEvent journals one operating-system event about an adapter.
+func (j *OutageJournal) AdapterEvent(now time.Time, source, note string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.add(OutageEvent{AtMS: now.UnixMilli(), Slot: -1, Source: source, Note: note, Kind: OutageAdapterEvent})
+}
+
 // Events returns the recent ring, oldest first.
 func (j *OutageJournal) Events() []OutageEvent {
 	j.mu.Lock()
@@ -264,6 +275,7 @@ func (j *OutageJournal) ringLocked() []OutageEvent {
 // OutageSummary is the compact view for the status document.
 type OutageSummary struct {
 	Events         []OutageEvent   `json:"events"` // newest events only, oldest first
+	AdapterEvents  []OutageEvent   `json:"adapter_events"` // newest operating-system adapter events, oldest first
 	TotalEvents    uint64          `json:"total_events"`
 	LinkDowns      uint64          `json:"link_downs"`
 	SlotDowns      []uint64        `json:"slot_downs"`
@@ -289,9 +301,19 @@ func (j *OutageJournal) Summary() OutageSummary {
 		}
 		return s
 	}
-	ring := j.ringLocked()
+	var ring, adapter []OutageEvent
+	for _, e := range j.ringLocked() {
+		if e.Kind == OutageAdapterEvent {
+			adapter = append(adapter, e)
+		} else {
+			ring = append(ring, e)
+		}
+	}
 	if len(ring) > outageSnapshotLen {
 		ring = ring[len(ring)-outageSnapshotLen:]
+	}
+	if len(adapter) > outageSnapshotLen {
+		adapter = adapter[len(adapter)-outageSnapshotLen:]
 	}
 	nowMin := time.Now().UnixMilli() / 60000
 	var hour, day uint64
@@ -305,7 +327,7 @@ func (j *OutageJournal) Summary() OutageSummary {
 			hour += uint64(b.downs)
 		}
 	}
-	s := OutageSummary{Events: ring, TotalEvents: j.seq, LinkDowns: j.byKind[kindID(OutageLinkDown)],
+	s := OutageSummary{Events: ring, AdapterEvents: adapter, TotalEvents: j.seq, LinkDowns: j.byKind[kindID(OutageLinkDown)],
 		SlotDowns: append([]uint64(nil), j.slotDowns[:]...), SlotDownMS: append([]float64(nil), j.slotDownMS[:]...),
 		NoLinksCount: j.noLinksCount, NoLinksMaxMS: j.noLinksMaxMS, NoLinksNow: !j.noLinksSince.IsZero(),
 		DownsLastHour: hour, DownsLastDay: day, Components: make([]ComponentInfo, 0, len(j.comps))}
@@ -352,6 +374,13 @@ func (r *Receiver) Outages() OutageSummary {
 func (r *Receiver) NoteComponent(source string, ok bool, note string) {
 	if r.outages != nil {
 		r.outages.Component(time.Now(), source, ok, note)
+	}
+}
+
+// NoteAdapterEvent records an operating-system event about an adapter.
+func (r *Receiver) NoteAdapterEvent(source, note string) {
+	if r.outages != nil {
+		r.outages.AdapterEvent(time.Now(), source, note)
 	}
 }
 

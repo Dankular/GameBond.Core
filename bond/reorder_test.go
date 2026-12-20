@@ -157,3 +157,25 @@ func TestRealHoleSurvivesAFloodOfShortLivedHoles(t *testing.T) {
 		t.Fatalf("hole table grew past its cap: %d", len(f.holes))
 	}
 }
+
+// A hole followed by an ICMP packet, or an ARP frame, is a loss too. The TCP and UDP counts must not be the only ones, or
+// the total says packets never arrived while both protocol counts read zero.
+func TestSkippedHolesOfOtherProtocolsAreCountedAsOther(t *testing.T) {
+	r, err := NewReorder(DefaultReorderConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	icmp := make([]byte, 28)
+	icmp[0], icmp[9] = 0x45, 1
+	r.Push(5, 0, icmp, now)
+	r.Push(5, 3, icmp, now) // numbers 1 and 2 are missing
+	r.Poll(now.Add(31 * time.Millisecond))
+	st := r.Stats()
+	if st.Skipped == 0 || st.SkippedOther != st.Skipped || st.SkippedTCP != 0 || st.SkippedUDP != 0 {
+		t.Fatalf("skipped %d, of which other %d tcp %d udp %d", st.Skipped, st.SkippedOther, st.SkippedTCP, st.SkippedUDP)
+	}
+	if st.Lost != st.LostOther || st.LostOther == 0 {
+		t.Fatalf("lost %d but only %d counted as other", st.Lost, st.LostOther)
+	}
+}

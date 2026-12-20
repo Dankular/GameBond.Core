@@ -53,6 +53,9 @@ type ReceiverStats struct {
 	// Malformed split by cause, and the last offending frame, so a rising Malformed count can be traced.
 	MalformedInnerPacket, MalformedBadEndpoint, MalformedDecode, MalformedUnknownPath, MalformedControl, MalformedFEC uint64
 	MalformedLast                                                                                                     string
+	// MalformedBy counts every refused datagram by kind (see MalformedKind); MalformedSample keeps the first few of each.
+	MalformedBy     [MalformedKinds]uint64
+	MalformedSample [MalformedKinds]string
 	PayloadPackets, PayloadBytes, WireRX, WireTX, SendErrors                                                          uint64
 	ReplayTooOld, ReplayTooFar                                                                                        uint64
 	IgnoredWhileRestarting                                                                                            uint64
@@ -77,6 +80,7 @@ type ReceiverStats struct {
 	BFDSent, BFDReceived, BFDUp, BFDDown, PathStalls           uint64
 }
 type receivePath struct {
+	malformed [MalformedKinds]uint64 // refused datagrams that arrived on this line, by kind
 	recoveryTokens                   float64 // bytes of recovery traffic this path may send now
 	recoveryAt                       time.Time
 	copySeen, copyMissed, copyLate   uint64
@@ -144,6 +148,7 @@ type pendingProbe struct {
 // implement transmit congestion control, link quotas, or TUN routing; callers
 // must not use it as a production edge server on its own.
 type Receiver struct {
+	cur                  PathKey // the line the datagram being handled arrived on, to attribute refusals
 	role                 string
 	version              string        // this side's build id (commit)
 	peerVersion          string        // the other side's build id, once it has said
@@ -412,6 +417,7 @@ func (r *Receiver) propagateOuterECN(p *receivePath, inner []byte, outerECN *byt
 	if err != nil {
 		r.stats.Malformed++
 		r.stats.MalformedInnerPacket++
+		r.flaw(MalformedInner, inner)
 		r.noteMalformed("inner-packet", inner, netip.AddrPort{})
 		return false
 	}
@@ -440,6 +446,7 @@ func (r *Receiver) noteMalformed(why string, b []byte, from netip.AddrPort) {
 func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, now time.Time, viaUDP bool, outerECN *byte) (ReceiveResult, error) {
 	var out ReceiveResult
 	key := PathKey{local, endpoint}
+	r.cur = key
 	timestamp := r.seconds(now)
 	// Provisioning is authenticated inside READY, but it can make that control
 	// datagram larger than the configured data MTU. Bound the exception tightly.
@@ -452,6 +459,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	if !endpoint.IsValid() {
 		r.stats.Malformed++
 		r.stats.MalformedBadEndpoint++
+		r.flaw(MalformedEndpoint, frame)
 		return out, nil
 	}
 	wireLen := len(frame)
@@ -459,6 +467,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		full, xerr := r.codec.Expand(frame)
 		if xerr != nil {
 			r.stats.AuthenticationErrors++
+			r.flaw(MalformedCompact, frame)
 			return out, nil
 		}
 		frame = full
@@ -467,9 +476,11 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	if err != nil {
 		if err == ErrAuthentication {
 			r.stats.AuthenticationErrors++
+			r.flaw(MalformedAuth, frame)
 		} else {
 			r.stats.Malformed++
 			r.stats.MalformedDecode++
+			r.flaw(frameFault(frame, r.codec.Session[:]), frame)
 			r.noteMalformed("decode: "+err.Error(), frame, endpoint)
 		}
 		return out, nil
@@ -481,6 +492,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		full, ok := expandStripedShort(payload)
 		if !ok {
 			r.stats.Malformed++
+			r.flaw(MalformedStripedShort, frame)
 			return out, nil
 		}
 		h.Kind, payload = Striped, full
@@ -488,6 +500,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	if r.role == "client" && r.paths[key] == nil {
 		r.stats.Malformed++ // configured peer only, as in the Python client
 		r.stats.MalformedUnknownPath++
+		r.flaw(MalformedUnknownPeer, frame)
 		r.noteMalformed(fmt.Sprintf("unknown-path local=%d", local), frame, endpoint)
 		return out, nil
 	}
@@ -662,6 +675,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	if !valid {
 		r.stats.Malformed++
 		r.stats.MalformedControl++
+		r.flaw(MalformedPayloadSize, frame)
 		r.noteMalformed(fmt.Sprintf("bad-payload kind=%d", h.Kind), frame, endpoint)
 		return out, nil
 	}
@@ -732,11 +746,13 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	case LinkPolicy:
 		if r.role != "server" {
 			r.stats.Malformed++
+			r.flaw(MalformedRole, frame)
 			break
 		}
 		revision, policy, decodeErr := decodePolicy(payload)
 		if decodeErr != nil || (revision == p.policyRevision && p.policy != nil && policy != *p.policy) {
 			r.stats.Malformed++
+			r.flaw(MalformedPolicy, frame)
 			break
 		}
 		if p.policy == nil || revision >= p.policyRevision {
@@ -755,6 +771,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	case VersionReq:
 		if r.role != "server" {
 			r.stats.Malformed++
+			r.flaw(MalformedRole, frame)
 			break
 		}
 		r.peerVersion, p.ecnPeer, p.shortPeer = parseVersionRequest(payload)
@@ -768,6 +785,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 	case VersionInfo:
 		if r.role != "client" {
 			r.stats.Malformed++
+			r.flaw(MalformedRole, frame)
 			break
 		}
 		r.peerVersion, r.peerState, p.ecnPeer, p.shortPeer = parseVersionInfo(payload)
@@ -780,6 +798,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		provisioning, decodeErr := decodeGatewayProvisioning(payload)
 		if decodeErr != nil {
 			r.stats.Malformed++
+			r.flaw(MalformedProvisioning, frame)
 			break
 		}
 		if r.provisioning != nil && provisioning.Revision <= r.provisioning.Revision {
@@ -791,6 +810,7 @@ func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, 
 		revision, epoch := binary.BigEndian.Uint64(payload), binary.BigEndian.Uint64(payload[8:])
 		if p.policy == nil {
 			r.stats.Malformed++
+			r.flaw(MalformedAckNoPolicy, frame)
 			break
 		}
 		if revision != p.policyRevision || (p.hasEpoch && p.rxEpoch != epoch) {

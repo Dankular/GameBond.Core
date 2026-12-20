@@ -252,12 +252,14 @@ func (r *Receiver) fecParityRS(body []byte, now time.Time) []fecHit {
 	if len(body) < rsHeader+2 {
 		r.stats.Malformed++
 		r.stats.MalformedFEC++
+		r.flaw(MalformedFECShort, body)
 		return nil
 	}
 	flow, base, mask, row := binary.BigEndian.Uint64(body), binary.BigEndian.Uint64(body[8:]), body[16], int(body[17])
 	if base%fecK != 0 || mask == 0 || row >= fecMaxRows {
 		r.stats.Malformed++
 		r.stats.MalformedFEC++
+		r.flaw(MalformedFECHeader, body)
 		return nil
 	}
 	if r.fec == nil {
@@ -265,48 +267,83 @@ func (r *Receiver) fecParityRS(body []byte, now time.Time) []fecHit {
 	}
 	r.fec.lastParity = now
 	g := r.fecGroup(fecKey{flow, base})
-	if g.rs.mask&(1<<row) != 0 {
+	// A flow that goes quiet has its group flushed early and then resumes in the same group, so one group can
+	// carry parity sets over different members. Rows only combine within one membership: a row computed over
+	// other members decodes to garbage.
+	var set *rsRows
+	for i := range g.rs {
+		if g.rs[i].members == mask {
+			set = &g.rs[i]
+			break
+		}
+	}
+	if set == nil {
+		if len(g.rs) >= fecMaxSets {
+			return nil
+		}
+		g.rs = append(g.rs, rsRows{members: mask})
+		set = &g.rs[len(g.rs)-1]
+	}
+	if set.mask&(1<<row) != 0 {
 		return nil
 	}
-	g.rs.mask |= 1 << row
-	g.rs.members = mask
-	g.rs.rows[row] = append([]byte(nil), body[rsHeader:]...)
+	set.mask |= 1 << row
+	set.rows[row] = append([]byte(nil), body[rsHeader:]...)
 	return r.fecTryRS(g)
 }
 
-// fecTryRS rebuilds every missing member it can: n missing members need n rows.
+// fecMaxSets bounds the parity sets (distinct memberships) one group may hold.
+const fecMaxSets = 4
+
+// fecTryRS rebuilds what every parity set of the group can, and drops the group once none of them has a member missing.
 func (r *Receiver) fecTryRS(g *fecGroup) []fecHit {
-	if g.rs.mask == 0 {
+	var hits []fecHit
+	done := len(g.rs) > 0
+	for i := range g.rs {
+		hits = append(hits, r.fecTrySet(g, &g.rs[i])...)
+		if g.rs[i].members&^g.have != 0 {
+			done = false
+		}
+	}
+	if done {
+		r.fecDrop(g)
+	}
+	return hits
+}
+
+// fecTrySet rebuilds every missing member of one parity set it can: n missing members need n rows.
+func (r *Receiver) fecTrySet(g *fecGroup, set *rsRows) []fecHit {
+	if set.mask == 0 {
 		return nil
 	}
-	members := g.rs.members
+	members := set.members
 	missing := members &^ g.have
 	if missing == 0 {
-		r.fecDrop(g)
 		return nil
 	}
 	n := bits.OnesCount8(missing)
-	if n > bits.OnesCount8(g.rs.mask) {
+	if n > bits.OnesCount8(set.mask) {
 		return nil
 	}
 	var rowIdx []int
 	for i := 0; i < fecMaxRows && len(rowIdx) < n; i++ {
-		if g.rs.mask&(1<<i) != 0 {
+		if set.mask&(1<<i) != 0 {
 			rowIdx = append(rowIdx, i)
 		}
 	}
-	length := len(g.rs.rows[rowIdx[0]])
+	length := len(set.rows[rowIdx[0]])
 	for _, i := range rowIdx {
-		if len(g.rs.rows[i]) != length {
+		if len(set.rows[i]) != length {
 			r.stats.Malformed++
 			r.stats.MalformedFEC++
+			r.flaw(MalformedFECRows, set.rows[i])
 			return nil
 		}
 	}
 	// Subtract the known members from each chosen row.
 	known := make([][]byte, n)
 	for a, ri := range rowIdx {
-		known[a] = append([]byte(nil), g.rs.rows[ri]...)
+		known[a] = append([]byte(nil), set.rows[ri]...)
 		for m := 0; m < fecK; m++ {
 			if members&(1<<m) == 0 || missing&(1<<m) != 0 {
 				continue
@@ -374,15 +411,13 @@ func (r *Receiver) fecTryRS(g *fecGroup) []fecHit {
 		if size == 0 || 2+size > len(block) {
 			r.stats.Malformed++
 			r.stats.MalformedFEC++
+			r.flaw(MalformedFECRebuild, block)
 			continue
 		}
 		g.have |= 1 << m
 		r.stats.FECRecovered++
 		r.stats.FECRecoveredRS++
 		hits = append(hits, fecHit{g.key.flow, g.key.base + uint64(m), append([]byte(nil), block[2:2+size]...)})
-	}
-	if g.have&members == members {
-		r.fecDrop(g)
 	}
 	return hits
 }

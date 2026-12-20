@@ -233,3 +233,57 @@ func TestTwoLostPacketsInOneGroupAreRepairedWithoutARoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// rsRowsFor builds the parity rows the sender would emit for the listed members of one group.
+func rsRowsFor(base uint64, members []int, payloads [][]byte, rows int) [][]byte {
+	f := &sendFlow{id: 77, fecBase: base}
+	for _, m := range members {
+		f.rsAccumulate(m, payloads[m])
+		f.fecMask |= 1 << m
+	}
+	var out [][]byte
+	for r := 0; r < rows; r++ {
+		body := make([]byte, rsHeader+len(f.fecRS[r]))
+		binary.BigEndian.PutUint64(body, f.id)
+		binary.BigEndian.PutUint64(body[8:], f.fecBase)
+		body[16] = f.fecMask
+		body[17] = byte(r)
+		copy(body[rsHeader:], f.fecRS[r])
+		out = append(out, body)
+	}
+	return out
+}
+
+// A parity group is flushed early when its flow goes quiet for parityFlushAfter, and the flow then carries on in the same
+// group, so the sender emits two parity sets for one group, each over different members. Rows from the two sets must never
+// be combined: every rebuilt packet has to be byte for byte the original, and nothing may count as malformed.
+func TestParityRowsOfTwoMembershipsForOneGroupAreNeverMixed(t *testing.T) {
+	payloads, _ := rsGroup()
+	first := rsRowsFor(16, []int{0, 1, 2}, payloads, 2)
+	second := rsRowsFor(16, []int{3, 4, 5, 6, 7}, payloads, 3)
+	g, _ := receiverFor(t)
+	now := time.Now()
+	got := map[uint64][]byte{}
+	take := func(hits []fecHit) {
+		for _, h := range hits {
+			got[h.number] = h.payload
+		}
+	}
+	take(g.r.fecParityRS(first[0], now))
+	take(g.r.fecParityRS(second[0], now)) // same row number, other membership
+	take(g.r.fecParityRS(second[1], now))
+	for i := 0; i < fecK; i++ {
+		if i == 1 || i == 4 { // one lost member in each set
+			continue
+		}
+		take(g.r.fecData(77, 16+uint64(i), payloads[i], now))
+	}
+	if g.r.stats.Malformed != 0 {
+		t.Fatalf("%d frames counted malformed (%d FEC)", g.r.stats.Malformed, g.r.stats.MalformedFEC)
+	}
+	for _, m := range []int{1, 4} {
+		if !bytes.Equal(got[16+uint64(m)], payloads[m]) {
+			t.Fatalf("member %d not rebuilt correctly (got %d bytes, want %d)", m, len(got[16+uint64(m)]), len(payloads[m]))
+		}
+	}
+}

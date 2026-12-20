@@ -181,3 +181,20 @@ func TestComponentEventsSurviveTheDurableLog(t *testing.T) {
 		t.Fatalf("%v %+v", err, got)
 	}
 }
+
+// Operating-system adapter events get their own list, so a burst of them cannot push link failures out of the status window.
+func TestAdapterEventsAreKeptApartFromLinkEvents(t *testing.T) {
+	j := newOutageJournal()
+	now := time.Now()
+	j.Record(now, 0, OutageLinkDown, "silence", 0)
+	for i := 0; i < 200; i++ {
+		j.AdapterEvent(now, "nic:Ethernet", "NDIS 10400 L3: link down")
+	}
+	s := j.Summary()
+	if len(s.Events) != 1 || s.Events[0].Kind != OutageLinkDown {
+		t.Fatalf("link events %+v", s.Events)
+	}
+	if len(s.AdapterEvents) != outageSnapshotLen || s.AdapterEvents[0].Source != "nic:Ethernet" || s.AdapterEvents[0].Kind != OutageAdapterEvent {
+		t.Fatalf("adapter events %d %+v", len(s.AdapterEvents), s.AdapterEvents[0])
+	}
+}

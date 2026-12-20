@@ -42,7 +42,7 @@ type fecGroup struct {
 	parityMask uint8
 	parity     []byte
 	order      *list.Element
-	rs         rsRows
+	rs         []rsRows // one set of rows per membership the sender emitted for this group
 }
 type fecState struct {
 	groups     map[fecKey]*fecGroup
@@ -98,12 +98,14 @@ func (r *Receiver) fecParity(body []byte, now time.Time) fecHit {
 	if len(body) < parityHeader+2 {
 		r.stats.Malformed++
 		r.stats.MalformedFEC++
+		r.flaw(MalformedFECShort, body)
 		return fecHit{}
 	}
 	flow, base, mask := binary.BigEndian.Uint64(body), binary.BigEndian.Uint64(body[8:]), body[16]
 	if base%fecK != 0 || mask == 0 {
 		r.stats.Malformed++
 		r.stats.MalformedFEC++
+		r.flaw(MalformedFECHeader, body)
 		return fecHit{}
 	}
 	if r.fec == nil {
@@ -153,6 +155,7 @@ func (r *Receiver) fecTry(g *fecGroup) fecHit {
 	if n == 0 || 2+n > len(block) {
 		r.stats.Malformed++
 		r.stats.MalformedFEC++
+		r.flaw(MalformedFECRebuild, g.parity)
 		r.fecDrop(g)
 		return fecHit{}
 	}

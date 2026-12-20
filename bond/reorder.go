@@ -248,10 +248,12 @@ func DefaultReorderConfig() ReorderConfig {
 type ReorderStats struct {
 	Delivered, Duplicates, Late, Gaps, Skipped, DeadlineFlushes, CapacityFlushes uint64
 	// Protocol split (IPv4 protocol of the packet after the hole) for diagnosing loss.
-	SkippedTCP, SkippedUDP, LateTCP, LateUDP uint64
+	// The protocol is that of the packet after the hole (Skipped) or of the late packet itself (Late); Other is anything that
+	// is neither TCP nor UDP (ICMP, ARP, non-IP frames), which the TCP and UDP counts leave out.
+	SkippedTCP, SkippedUDP, SkippedOther, LateTCP, LateUDP, LateOther uint64
 	// Lost is Skipped minus the skipped packets that arrived afterwards: packets that
 	// never came. Computed in Stats.
-	Lost, LostTCP, LostUDP uint64
+	Lost, LostTCP, LostUDP, LostOther uint64
 	// How long a hole waits before it is declared lost, as currently adapted to the
 	// paths' RTT difference (milliseconds).
 	TimeoutMS, UDPTimeoutMS                                       float64
@@ -334,6 +336,7 @@ func (r *Reorder) Stats() ReorderStats {
 		return a - b
 	}
 	result.LostTCP, result.LostUDP = sub(result.SkippedTCP, result.LateTCP), sub(result.SkippedUDP, result.LateUDP)
+	result.LostOther = sub(result.SkippedOther, result.LateOther)
 	result.Lost = sub(result.Skipped, result.Late)
 	return result
 }
@@ -418,6 +421,8 @@ func (r *Reorder) gap(f *orderedFlow, number uint64, after []byte) {
 		r.stats.SkippedTCP += gap
 	case 17:
 		r.stats.SkippedUDP += gap
+	default:
+		r.stats.SkippedOther += gap
 	}
 	if math.MaxUint64-r.stats.Skipped < gap {
 		r.stats.Skipped = math.MaxUint64
@@ -539,6 +544,8 @@ func (r *Reorder) push(id, number uint64, payload []byte, now time.Time, viaLine
 				r.stats.LateTCP++
 			case 17:
 				r.stats.LateUDP++
+			default:
+				r.stats.LateOther++
 			}
 		} else {
 			r.stats.Duplicates++

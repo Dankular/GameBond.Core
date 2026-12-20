@@ -75,6 +75,8 @@ type SenderStats struct {
 	// the cache by age or size, or every resend attempt used. ReplaySkipped counts
 	// failover replays not sent because a healthy path already held a copy.
 	SackNotRepairable, SackExpired, SackExhausted, ReplaySkipped uint64
+	// RepairAttemptsRefunded counts repairs sent while every line was BFD-down: sent, but not charged against the packet's attempts.
+	RepairAttemptsRefunded uint64
 	// RecoveryPeak10ms is the most recovery frames (resends and replays) sent in any
 	// 10 ms window: how bursty recovery has been.
 	RecoveryPeak10ms uint64
@@ -975,6 +977,8 @@ type PathSnapshot struct {
 	Suspect                                          bool
 	BFD                                              map[string]any
 	Local                                            int // client uplink index (socket slot)
+	// Refused counts datagrams this line delivered that were refused, by MalformedKind name; nil when none.
+	Refused map[string]uint64
 }
 
 func (s *Sender) Paths(now time.Time) []PathSnapshot {
@@ -1001,7 +1005,7 @@ func (s *Sender) Paths(now time.Time) []PathSnapshot {
 		}
 		budget["first_share"], budget["latent_error"] = share, wins >= 1000 && p.lateCopies >= 1000 && share < .02
 		budget["first_wins"], budget["late_copies"], budget["skew_ms"], budget["skew_max_ms"] = p.firstWins, p.lateCopies, p.skewMS, p.skewMaxMS
-		out = append(out, PathSnapshot{p.endpoint, p.ready, p.ready && now.Sub(p.last) < 3*time.Second, p.rtt * 1000, p.jitter * 1000, p.wireTX, p.wireRX, p.probeSent, p.probeAcked, p.probeLost, policy, budget, mtuStats(p), p.mtuAcks, p.mtuSkips, p.policyConfirmed, p.suspect, p.bfdStatus(now), p.local})
+		out = append(out, PathSnapshot{p.endpoint, p.ready, p.ready && now.Sub(p.last) < 3*time.Second, p.rtt * 1000, p.jitter * 1000, p.wireTX, p.wireRX, p.probeSent, p.probeAcked, p.probeLost, policy, budget, mtuStats(p), p.mtuAcks, p.mtuSkips, p.policyConfirmed, p.suspect, p.bfdStatus(now), p.local, p.malformedCounts()})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if c := out[i].Endpoint.Compare(out[j].Endpoint); c != 0 {
