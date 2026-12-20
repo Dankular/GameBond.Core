@@ -84,7 +84,7 @@ Each link is a UDP path to the server; the receiver reassembles one IPv4 packet 
 **Queueing and QoS**
 - Urgent and bulk queues are separate and bounded in packets and bytes.
 - Bulk traffic uses a deficit-round-robin fair queue per flow. Overload evicts from the largest flow.
-- Per-flow CoDel with ECN marking (`EnableCoDel`, off by default), tuned for 50-150 ms satellite RTT.
+- No CoDel: it was removed on 2026-12-19 (it dropped packets the pacer had only held, about 0.4% of a download). Queue delay is bounded by each class's `MaxAge` instead.
 - Per-path congestion budget with delay-based growth, a loss ceiling and a decaying base-RTT baseline.
 - Classifier and adaptive QoS: DSCP classes `bulk` 0, `stream` 18, `call` 26 and `game` 46, each with a
   deadline (defaults 120 ms, 60 ms and 20 ms for stream, call and game), queue capacity and replication.
@@ -157,6 +157,14 @@ Add an entry under **Unreleased** with every change that alters behaviour, and m
 tag is cut. Dates are the commit dates in git (UTC).
 
 ### Unreleased
+2026-12-19 and 2026-12-20, from a live investigation of why a 70 Mbit/s target gave 22 to 40. Measured on the exits with per-second counters, not simulated.
+- **CoDel removed** (`1521536`). It treated pacer hold time as queue delay and dropped ~0.4% of downloads, which capped every TCP flow near 4 to 5 Mbit/s. `EnableCoDel` and its stats are gone; the fair queue stays.
+- **`L2InboundData` counter** (`c31f043`). A standby exit counted its own outbound L2 frames as client data, so it believed it was serving and never applied failover snapshots. Inbound non-control L2 frames are now counted separately.
+- **Bulk copies keep off a bloated line** (`b07db1e`, `0b41a9e`, `6aa2b4c`). Redundancy copies bypass the pacer by design, so a slow line could be buried in its own copies (124 to 190 ms of queue) while looking app-limited, and those copies arrived too late to protect anything. `Budget.Bloated` flags a path whose smoothed RTT sits far above its base RTT; bulk copies skip it for one second afterwards. The test uses the base RTT and the delay floor only, never the RTT variance (a jittery line's variance hid a 190 ms queue). Copies under 500 bytes (game and voice packets) ignore the flag and always go. New counters `BulkHold*` say why `Bulk` declined to send (`ByWindow`, `ByRate`, `ByWire`, `Pin`, `NoPathReady`, and so on), and `PumpCalls` counts queue wake-ups.
+- **A pinned flow spills at once when the queue is backed up** (`1f3964a`). A head packet waiting up to 20 ms for its busy pinned line held every flow behind it while the other line sat idle. At 128 queued packets or more the flow moves to the idle line immediately. A 16-flow start used to drain 25% slower than it arrived, overflow the queue and reject 1.4k packets.
+- **The exit transmit queue holds one second of line rate** (`968d795`): 8192 packets and 16 MiB, bulk class floor 8192 (was 4096 packets, 8 MiB, floor 2048). `MaxAge` (1 s) now bounds the delay, not a packet count. Flow-start rejections went from 1.3k to 1.7k per burst to 0.
+- **Bulk copies are charged to a line's rate clock with the same burst credit as primaries** (`d289fab`). `Sent` advanced the clock from `now - credit`, but a copy restarted it at `now`, erasing the credit, so a line carrying both released about one packet per wake-up. Two duplicated 100 Mbit/s lines gave 49.6 Mbit/s of payload at a 1 ms wake and give 91.4 now (the line rate). Parity, repairs, priority and control frames keep the strict clock. Regression test `TestDuplicatedLinesReachLineRateAtCoarseWakeups`. On the live exit, queue expiries over three 16-flow runs fell from 5,210 to 14.
+- Known failing test: `TestStripedBurstDeletionIsRecovered` (striped mode, off in production). Over seven burst positions the previous code loses 5 to 11 packets at six of them and this code at two. The test only passed at position 700 by luck, so the failure shows a position-dependent weakness that predates these changes, not a new one.
 - **BFD detects a dead line in 150 ms, down from 500 ms.** Interval 100 ms to 50 ms and multiplier 5 to 3. The
   limit widens to 1.5 times the longest inter-frame gap the line produced recently (cap 500 ms, 5 s half-life)
   so a jittery hotspot is not declared down by its own jitter, and it is evaluated on every `Tick` rather than
