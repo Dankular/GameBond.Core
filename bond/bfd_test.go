@@ -89,3 +89,55 @@ func TestBFDHoldDownGrowsWithRepeatedFlaps(t *testing.T) {
 		t.Fatalf("flaps %d after a quiet window, want 1", p.bfd.flaps)
 	}
 }
+
+// A line that stalls now and then (every 9 s, far apart compared with the hold-down) must come back after the minimum hold
+// each time and never be held out longer: it is bursty, not flapping.
+func TestBFDBurstyLineIsNeverHeldBeyondTheMinimum(t *testing.T) {
+	r := &Receiver{}
+	p := &receivePath{}
+	t0 := time.Unix(1000, 0)
+	frame := func(hears byte) []byte { return []byte{hears, bfdMultiplier, 100, 0, 0, 0, 0, 0} }
+	r.bfdReceived(p, frame(1), t0)
+	for i := 1; i <= 8; i++ {
+		fail := t0.Add(time.Duration(i) * 9 * time.Second)
+		r.bfdReceived(p, frame(0), fail) // the peer stopped hearing us
+		if !p.bfdDown() {
+			t.Fatalf("burst %d not detected", i)
+		}
+		// Heard again at once; it must be back after the minimum hold and a frame or two.
+		for ms := 50; ms <= 400; ms += 50 {
+			r.bfdReceived(p, frame(1), fail.Add(time.Duration(ms)*time.Millisecond))
+		}
+		if p.bfdDown() {
+			t.Fatalf("burst %d: still held out %v after recovering (flaps=%d, hold=%v)", i, 400*time.Millisecond, p.bfd.flaps, p.bfd.hold())
+		}
+		if p.bfd.flaps != 1 {
+			t.Fatalf("burst %d counted as %d flaps; failures 9 s apart are not flapping", i, p.bfd.flaps)
+		}
+	}
+}
+
+// A line that fails again right after each recovery is flapping and its hold-down still grows to the cap.
+func TestBFDRapidFlappingStillEscalatesToTheCap(t *testing.T) {
+	r := &Receiver{}
+	p := &receivePath{}
+	t0 := time.Unix(1000, 0)
+	frame := func(hears byte) []byte { return []byte{hears, bfdMultiplier, 100, 0, 0, 0, 0, 0} }
+	r.bfdReceived(p, frame(1), t0)
+	now := t0.Add(time.Second)
+	for i := 0; i < 8; i++ {
+		r.bfdReceived(p, frame(0), now) // fails
+		hold := p.bfd.hold()
+		// healthy frames for the whole hold-down: the line comes back, then fails again at once
+		for ms := 50; time.Duration(ms)*time.Millisecond <= hold+200*time.Millisecond; ms += 50 {
+			r.bfdReceived(p, frame(1), now.Add(time.Duration(ms)*time.Millisecond))
+		}
+		if p.bfdDown() {
+			t.Fatalf("failure %d: still down after its %v hold-down", i+1, hold)
+		}
+		now = now.Add(hold + 300*time.Millisecond)
+	}
+	if p.bfd.hold() != bfdHoldMax {
+		t.Fatalf("hold %v after eight quick re-failures, want the cap %v (flaps=%d)", p.bfd.hold(), bfdHoldMax, p.bfd.flaps)
+	}
+}

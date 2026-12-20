@@ -33,7 +33,12 @@ const (
 	// costs only copies, never delivery.
 	bfdHoldMin    = 250 * time.Millisecond
 	bfdHoldMax    = 4 * time.Second
-	bfdFlapWindow = 30 * time.Second
+	// bfdFlapWindow is how close together two failures must be to count as flapping. It is twice the longest hold-down:
+	// a line that fails again within a couple of hold-downs is unstable and is kept out longer, but one that stalls every
+	// 5-15 s (a bursty uplink, measured 2026-12-20: five failures in 45 s, none of them an outage) is not flapping. With
+	// the old 30 s window those kept escalating to the 4 s cap and the line sat out about 40% of the time while it
+	// carried traffic and answered pings.
+	bfdFlapWindow = 2 * bfdHoldMax
 	bfdPayload    = 8
 )
 
