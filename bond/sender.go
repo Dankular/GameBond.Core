@@ -83,6 +83,7 @@ type SenderStats struct {
 	// DeadPathLost counts frames on a path that stopped answering, declared lost at once.
 	DeadPathLost             uint64
 	TailProbed, ParityRSSent uint64
+	ParityOnData             uint64 // parity frames also sent on the line that carried the data (ParityBothLines)
 }
 
 // Sender is the actor-owned transmit half. A caller retries a pending bulk
@@ -96,6 +97,7 @@ type Sender struct {
 	parityOpen        map[*sendFlow]struct{} // flows holding a partly filled parity group
 	parityMin         int                    // parity rows per group: floor and ceiling (0 = built-in)
 	parityMax         int
+	parityBoth        bool // send each parity frame on the data line as well as on the other line
 	heat              float64 // decaying count of recently lost frames
 	heatAt            time.Time
 	strictDuplication bool
@@ -904,6 +906,11 @@ func (s *Sender) Bulk(payload []byte, key string, now time.Time, writer Datagram
 // SetStrictDuplication makes duplicated bulk wait for its second copy to fit instead of falling
 // back to parity: delivery then caps at the slower line, with every packet fully duplicated.
 func (s *Sender) SetStrictDuplication(on bool) { s.strictDuplication = on }
+
+// SetParityBothLines sends every parity frame on the line that carried the data as well as on the other line. The other
+// line alone is slower by its RTT difference, so a lost packet on the fast line was repaired only after the reorder
+// deadline; parity on the data line arrives with the data. The receiver keeps the first copy of each row.
+func (s *Sender) SetParityBothLines(on bool) { s.parityBoth = on }
 
 // SetRepairFastDup sends each repair request twice on the fastest line and each repair resend twice on its line, so
 // one lost request or resend does not cost the held flow another round trip. It costs about the loss rate in extra bytes.

@@ -201,6 +201,23 @@ func (s *Sender) writeParity(kind byte, body []byte, used *receivePath, paths []
 			s.stats.ParityRSSent++
 		}
 	}
+	s.parityOnData(kind, body, used, target, now, writer)
+}
+
+// parityOnData sends the same parity frame on the line that carried the data, when that is a different line from the
+// one it just went on and BFD has not declared it down (SetParityBothLines).
+func (s *Sender) parityOnData(kind byte, body []byte, used, target *receivePath, now time.Time, writer DatagramWriter) {
+	if !s.parityBoth || used == nil || used == target || used.bfdDown() {
+		return
+	}
+	frame, err := s.r.codec.Encode(kind, body)
+	if err != nil {
+		return
+	}
+	if s.written(Datagram{Endpoint: used.endpoint, Frame: frame, Local: used.local}, used, now, writer) {
+		s.stats.Copies++
+		s.stats.ParityOnData++
+	}
 }
 
 // emitParityRS sends rows parity rows for the finished group.

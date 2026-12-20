@@ -42,6 +42,7 @@ type SessionOptions struct {
 	StripeAbove                  float64
 	FastLaneAbove                float64 // heavy bulk rides the best line alone, parity as its reserve (fastlane.go); 0 = off
 	ParityRowsMin, ParityRowsMax int
+	ParityBothLines              bool // parity on the data line too, not only on the other one
 	DelayControl, DelayAssertive bool
 	ECN                          bool
 	// LabMode disables adaptive loss protection and reorder smoothing so
@@ -137,6 +138,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 	sender.SetStrictDuplication(options.StrictDuplication)
 	sender.SetRepairFastDup(options.RepairFastDup)
 	sender.SetParityRows(options.ParityRowsMin, options.ParityRowsMax)
+	sender.SetParityBothLines(options.ParityBothLines)
 	sender.EnableLossTracking(options.LossTracking)
 	sender.SetLabMode(options.LabMode)
 	sender.SetCompactFrames(options.CompactFrames)

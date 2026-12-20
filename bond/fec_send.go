@@ -289,6 +289,7 @@ func (s *Sender) emitParity(f *sendFlow, used *receivePath, paths []*receivePath
 		s.stats.Copies++
 		s.stats.ParitySent++
 	}
+	s.parityOnData(Parity, body, used, target, now, writer)
 }
 
 // lossSteered applies the steering hysteresis to one path.
