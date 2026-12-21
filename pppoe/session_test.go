@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -23,6 +24,7 @@ type rig struct {
 	cancel context.CancelFunc
 	udp    *UDPNet
 	events chan string
+	hook   atomic.Pointer[func(*ServerSession, []byte)]
 }
 
 func fast(c *Config) {
@@ -59,6 +61,10 @@ func newRig(t *testing.T, mc func(*Config), ms func(*ServerConfig)) *rig {
 	}
 	userOnPkt := sc.OnPacket
 	sc.OnPacket = func(s *ServerSession, p []byte) {
+		if h := r.hook.Load(); h != nil {
+			(*h)(s, p)
+			return
+		}
 		if userOnPkt != nil {
 			userOnPkt(s, p)
 			return
@@ -171,7 +177,7 @@ func TestUDPOverSession(t *testing.T) {
 	// ICMP echo requests from the concentrator are answered by the userspace stack.
 	got := make(chan []byte, 1)
 	ss := r.srv.Sessions()[0]
-	r.srv.cfg.OnPacket = func(_ *ServerSession, p []byte) {
+	hook := func(_ *ServerSession, p []byte) {
 		if p[9] == 1 && p[20] == 0 {
 			select {
 			case got <- append([]byte(nil), p...):
@@ -179,6 +185,7 @@ func TestUDPOverSession(t *testing.T) {
 			}
 		}
 	}
+	r.hook.Store(&hook)
 	ic := []byte{8, 0, 0, 0, 0x12, 0x34, 0, 1, 'x'}
 	binary.BigEndian.PutUint16(ic[2:], ipChecksum(ic))
 	req := (&UDPNet{c: r.cli}).buildIP(addrLocal, l.Local, 1, ic)
@@ -243,54 +250,54 @@ func TestDeadPeerDetectedByEcho(t *testing.T) {
 
 func TestDiscoverySurvivesLoss(t *testing.T) {
 	r := newRig(t, nil, nil)
-	drop := 0
+	var drop atomic.Int32
 	r.sio.setFilter(func(f []byte) bool { // lose the first PADO and the first PADS
 		fr, err := ParseFrame(f)
-		if err == nil && fr.EtherType == EtherDiscovery && (fr.Code == CodePADO || fr.Code == CodePADS) && drop < 2 {
-			drop++
+		if err == nil && fr.EtherType == EtherDiscovery && (fr.Code == CodePADO || fr.Code == CodePADS) && drop.Load() < 2 {
+			drop.Add(1)
 			return false
 		}
 		return true
 	})
 	r.up(t)
-	if drop != 2 {
-		t.Fatalf("filter dropped %d frames", drop)
+	if drop.Load() != 2 {
+		t.Fatalf("filter dropped %d frames", drop.Load())
 	}
 }
 
 func TestLCPRetransmitSurvivesLoss(t *testing.T) {
 	r := newRig(t, nil, nil)
-	lost := 0
+	var lost atomic.Int32
 	r.cio.setFilter(func(f []byte) bool { // lose the client's first three PPP frames
 		fr, err := ParseFrame(f)
-		if err == nil && fr.EtherType == EtherSession && lost < 3 {
-			lost++
+		if err == nil && fr.EtherType == EtherSession && lost.Load() < 3 {
+			lost.Add(1)
 			return false
 		}
 		return true
 	})
 	r.up(t)
-	if lost != 3 {
-		t.Fatalf("filter dropped %d", lost)
+	if lost.Load() != 3 {
+		t.Fatalf("filter dropped %d", lost.Load())
 	}
 }
 
 func TestVLAN(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.VLAN = 911 }, func(s *ServerConfig) { s.VLAN = 911 })
-	var tagged, untagged int
+	var tagged, untagged atomic.Int32
 	r.cio.setFilter(func(f []byte) bool {
 		if fr, err := ParseFrame(f); err == nil {
 			if fr.VLAN == 911 {
-				tagged++
+				tagged.Add(1)
 			} else {
-				untagged++
+				untagged.Add(1)
 			}
 		}
 		return true
 	})
 	r.up(t)
-	if tagged == 0 || untagged != 0 {
-		t.Fatalf("tagged=%d untagged=%d", tagged, untagged)
+	if tagged.Load() == 0 || untagged.Load() != 0 {
+		t.Fatalf("tagged=%d untagged=%d", tagged.Load(), untagged.Load())
 	}
 	// Different VLAN on the concentrator: nothing is ever heard.
 	r2 := newRig(t, func(c *Config) { c.VLAN = 911 }, func(s *ServerConfig) { s.VLAN = 10 })
