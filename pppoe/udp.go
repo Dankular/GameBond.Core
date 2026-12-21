@@ -312,3 +312,6 @@ func (u *UDPConn) Close() error {
 	u.closeLocked()
 	return nil
 }
+
+// DFEnforced reports that every datagram leaves with don't-fragment set.
+func (u *UDPConn) DFEnforced() bool { return true }
