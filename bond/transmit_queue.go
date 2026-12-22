@@ -27,8 +27,8 @@ type TransmitQueueStats struct {
 	// PriorityWaitMaxMS and the over-counters report how long urgent packets
 	// sat in the queue before being written (0 means released immediately).
 	PumpCalls, ExpiredInWait, PrioritySent, PriorityWaitOver1ms, PriorityWaitOver5ms uint64
-	PriorityWaitMaxMS                                                     float64
-	QueuedPackets, QueuedBytes, PeakPackets                               int
+	PriorityWaitMaxMS                                                                float64
+	QueuedPackets, QueuedBytes, PeakPackets                                          int
 	// Expiry diagnosis: why bulk packets aged out. WaitSum/Max are the time an expired bulk packet
 	// sat queued; AllDown counts expiries while every line was BFD-down; Untried counts expiries of
 	// packets no send was ever attempted for (the pump did not reach them, or nothing was ready).
@@ -38,6 +38,54 @@ type TransmitQueueStats struct {
 	PumpGapMaxMS                               float64
 	PumpGapOver50ms, PumpGapOver250ms          uint64
 	ExpiredBulkAfterGap                        uint64 // expiries in a Pump call that followed a gap over 50 ms
+	// ExpiredByTag splits Expired by the packet's class tag; ExpiredFlows names the flows that lost the most (a bounded
+	// table: when it is full the flow with the fewest expiries makes room, so a heavy flow is never forgotten).
+	ExpiredByTag [64]uint64
+	ExpiredFlows [expiredFlowSlots]ExpiredFlow
+}
+
+const expiredFlowSlots = 16
+
+// ExpiredFlow is one flow's expiry count and the shortest and longest time its expired packets sat queued.
+type ExpiredFlow struct {
+	Flow                 string
+	Count                uint64
+	Priority             bool
+	MinWaitMS, MaxWaitMS float64
+}
+
+// noteExpired records one expired packet by tag and flow.
+func (q *TransmitQueue) noteExpired(p QueuedPacket, now time.Time) {
+	if p.Tag < 64 {
+		q.stats.ExpiredByTag[p.Tag]++
+	}
+	wait := 0.0
+	if !p.queuedAt.IsZero() {
+		wait = float64(now.Sub(p.queuedAt)) / float64(time.Millisecond)
+	}
+	free, lowest := -1, 0
+	for i := range q.stats.ExpiredFlows {
+		e := &q.stats.ExpiredFlows[i]
+		if e.Count == 0 {
+			if free < 0 {
+				free = i
+			}
+			continue
+		}
+		if e.Flow == p.Flow && e.Priority == p.Priority {
+			e.Count++
+			e.MinWaitMS, e.MaxWaitMS = min(e.MinWaitMS, wait), max(e.MaxWaitMS, wait)
+			return
+		}
+		if e.Count < q.stats.ExpiredFlows[lowest].Count || q.stats.ExpiredFlows[lowest].Count == 0 {
+			lowest = i
+		}
+	}
+	slot := free
+	if slot < 0 {
+		slot = lowest
+	}
+	q.stats.ExpiredFlows[slot] = ExpiredFlow{Flow: p.Flow, Count: 1, Priority: p.Priority, MinWaitMS: wait, MaxWaitMS: wait}
 }
 
 // TransmitQueue keeps urgent and bulk admission separate and bounds memory.
@@ -189,6 +237,7 @@ func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, e
 			q.remove(&q.priority)
 			q.stats.Expired++
 			q.stats.ExpiredPriority++
+			q.noteExpired(p, now)
 			continue
 		}
 		replicate := p.Replicate
@@ -233,6 +282,7 @@ func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, e
 			q.popBulk()
 			q.stats.Expired++
 			q.stats.ExpiredBulk++
+			q.noteExpired(p, now)
 			if p.held {
 				q.stats.ExpiredInWait++ // aged out while pacing or the window held it back
 			} else {
