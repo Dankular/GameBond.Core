@@ -78,6 +78,10 @@ type ReceiverStats struct {
 	FECParity, FECRecovered, FECRecoveredRS                    uint64
 	ReorderScale, ReorderScaleUDP                              float64
 	BFDSent, BFDReceived, BFDUp, BFDDown, PathStalls           uint64
+	// LoopStalls counts times this process did not reach the receiver for longer than the BFD detect time; LoopStallMaxMS
+	// is the longest. A line is not declared down for silence that this process caused (see noteRun).
+	LoopStalls     uint64
+	LoopStallMaxMS float64
 }
 type receivePath struct {
 	malformed [MalformedKinds]uint64 // refused datagrams that arrived on this line, by kind
@@ -97,6 +101,7 @@ type receivePath struct {
 	last                             time.Time
 	gapPeak                          time.Duration // longest recent gap between frames (faded by fadedGapPeak)
 	gapPeakAt                        time.Time
+	stallResume                      time.Time // the packet loop resumed from a stall of its own at this time (see Receiver.noteRun)
 	slowPeak                         time.Duration // the same, remembered for minutes: a line that stalls now and then keeps doing so
 	slowPeakAt                       time.Time
 	lastSequence                     uint64
@@ -171,6 +176,9 @@ type Receiver struct {
 	floor                uint64
 	paths                map[PathKey]*receivePath
 	outages              *OutageJournal
+	lastRun              time.Time // the last time the packet loop reached the receiver
+	stallResume          time.Time // when the loop last resumed after a stall of its own; silence is measured from here
+	lineLog              func(string)
 	recovery             map[int]recoveryState
 	copies               *CopyLedger[PathKey]
 	reorder              *Reorder
@@ -445,6 +453,7 @@ func (r *Receiver) noteMalformed(why string, b []byte, from netip.AddrPort) {
 
 func (r *Receiver) receiveVia(local int, frame []byte, endpoint netip.AddrPort, now time.Time, viaUDP bool, outerECN *byte) (ReceiveResult, error) {
 	var out ReceiveResult
+	r.noteRun(now)
 	key := PathKey{local, endpoint}
 	r.cur = key
 	timestamp := r.seconds(now)
@@ -986,6 +995,7 @@ func (r *Receiver) silenceLimit(p *receivePath, now time.Time) time.Duration {
 }
 
 func (r *Receiver) Tick(now time.Time) (ReceiveResult, error) {
+	r.noteRun(now)
 	r.tuneReorder(now)
 	r.pruneStalePaths(now)
 	out := ReceiveResult{Deliver: r.reorder.Poll(now)}

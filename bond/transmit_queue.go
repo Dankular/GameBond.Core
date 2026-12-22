@@ -29,6 +29,15 @@ type TransmitQueueStats struct {
 	PumpCalls, ExpiredInWait, PrioritySent, PriorityWaitOver1ms, PriorityWaitOver5ms uint64
 	PriorityWaitMaxMS                                                     float64
 	QueuedPackets, QueuedBytes, PeakPackets                               int
+	// Expiry diagnosis: why bulk packets aged out. WaitSum/Max are the time an expired bulk packet
+	// sat queued; AllDown counts expiries while every line was BFD-down; Untried counts expiries of
+	// packets no send was ever attempted for (the pump did not reach them, or nothing was ready).
+	// PumpGap* measure the time between Pump calls while bulk was queued.
+	ExpiredBulkWaitSumMS, ExpiredBulkWaitMaxMS float64
+	ExpiredBulkAllDown, ExpiredBulkUntried     uint64
+	PumpGapMaxMS                               float64
+	PumpGapOver50ms, PumpGapOver250ms          uint64
+	ExpiredBulkAfterGap                        uint64 // expiries in a Pump call that followed a gap over 50 ms
 }
 
 // TransmitQueue keeps urgent and bulk admission separate and bounds memory.
@@ -43,6 +52,7 @@ type TransmitQueue struct {
 	hasPeer             bool
 	classes             [64]int
 	qos                 *AdaptiveQoS
+	lastPump            time.Time
 }
 
 func NewTransmitQueue(sender *Sender, capacity, byteLimit int) (*TransmitQueue, error) {
@@ -154,6 +164,21 @@ func (q *TransmitQueue) EnqueueAt(packet QueuedPacket, now time.Time) bool {
 func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, error) {
 	q.syncPeer()
 	q.stats.PumpCalls++
+	afterGap := false
+	if !q.lastPump.IsZero() && q.bulk.Len() > 0 {
+		gap := float64(now.Sub(q.lastPump)) / float64(time.Millisecond)
+		if gap > q.stats.PumpGapMaxMS {
+			q.stats.PumpGapMaxMS = gap
+		}
+		if gap > 50 {
+			q.stats.PumpGapOver50ms++
+			afterGap = true
+		}
+		if gap > 250 {
+			q.stats.PumpGapOver250ms++
+		}
+	}
+	q.lastPump = now
 	if q.qos != nil {
 		q.qos.Observe(q.sender, now)
 	}
@@ -210,6 +235,21 @@ func (q *TransmitQueue) Pump(now time.Time, writer DatagramWriter) (time.Time, e
 			q.stats.ExpiredBulk++
 			if p.held {
 				q.stats.ExpiredInWait++ // aged out while pacing or the window held it back
+			} else {
+				q.stats.ExpiredBulkUntried++
+			}
+			if !p.queuedAt.IsZero() {
+				ms := float64(now.Sub(p.queuedAt)) / float64(time.Millisecond)
+				q.stats.ExpiredBulkWaitSumMS += ms
+				if ms > q.stats.ExpiredBulkWaitMaxMS {
+					q.stats.ExpiredBulkWaitMaxMS = ms
+				}
+			}
+			if afterGap {
+				q.stats.ExpiredBulkAfterGap++
+			}
+			if q.sender.everyLineDown() {
+				q.stats.ExpiredBulkAllDown++
 			}
 			continue
 		}

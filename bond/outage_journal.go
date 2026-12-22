@@ -1,6 +1,7 @@
 package bond
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -42,10 +43,14 @@ const (
 	// What the operating system itself logged about an adapter (Source names it, Note says what). Kept apart from the link
 	// events so a burst of them cannot push link failures out of the status window.
 	OutageAdapterEvent = "adapter_event"
+
+	// This process itself did not run for a while (GC, scheduling, a starved host). Slot is -1; DownMS is how long. A line
+	// that looks silent across such a stall is not blamed for it (see Receiver.noteRun).
+	OutageProcessStall = "process_stall"
 )
 
 var outageKinds = []string{OutageLinkDown, OutageLinkUp, OutageLinkLost, OutageLinkReady, OutageNoLinks, OutageLinksRestored,
-	OutageComponentDown, OutageComponentUp, OutageComponentError, OutageAdapterEvent}
+	OutageComponentDown, OutageComponentUp, OutageComponentError, OutageAdapterEvent, OutageProcessStall}
 
 func kindID(k string) uint8 {
 	for i, n := range outageKinds {
@@ -57,7 +62,7 @@ func kindID(k string) uint8 {
 }
 
 // Causes are stored as one byte in the durable log.
-var outageCauses = []string{"", "silence", "peer_not_hearing_us", "handshake_restart"}
+var outageCauses = []string{"", "silence", "peer_not_hearing_us", "handshake_restart", "local_stall"}
 
 func causeID(c string) uint8 {
 	for i, n := range outageCauses {
@@ -353,6 +358,10 @@ func (r *Receiver) anyCarrying() bool {
 	return false
 }
 
+// SetLineLog sends one text line per line transition and process stall to log (the exits write it to their own log, so
+// their side of a session can be read when a client reports an outage). It is called from the packet loop and must not block.
+func (r *Receiver) SetLineLog(log func(string)) { r.lineLog = log }
+
 // noteLine records a line transition and re-evaluates whether any line still carries.
 func (r *Receiver) noteLine(p *receivePath, now time.Time, kind, cause string, down time.Duration) {
 	if r.outages == nil {
@@ -360,6 +369,9 @@ func (r *Receiver) noteLine(p *receivePath, now time.Time, kind, cause string, d
 	}
 	r.outages.Record(now, p.local, kind, cause, down)
 	r.outages.Carrying(now, p.local, r.anyCarrying())
+	if r.lineLog != nil {
+		r.lineLog(fmt.Sprintf("line %s slot=%d peer=%s cause=%s down_ms=%.0f carrying=%v", kind, p.local, p.endpoint, cause, float64(down)/float64(time.Millisecond), r.anyCarrying()))
+	}
 }
 
 // Outages returns the journal summary.

@@ -158,8 +158,8 @@ func TestBFDStillDetectsADeadLine(t *testing.T) {
 	p := supervisionPair(t)
 	p.drop[0] = true
 	var down bool
-	for i := 0; i < 4 && !down; i++ { // up to 1 s
-		p.step()
+	for i := 0; i < 100 && !down; i++ { // up to 1 s, a loop that wakes every 10 ms
+		p.stepBy(10 * time.Millisecond)
 		for _, path := range p.server.paths {
 			if path.local == 0 && path.bfdDown() {
 				down = true

@@ -63,6 +63,8 @@ type SessionOptions struct {
 	RepairFastDup bool
 	// ShortStriped advertises the 16-byte striped header; it is used once the peer advertises it too (receivers always accept it).
 	ShortStriped bool
+	// LineLog, when set, receives one text line per line transition and per stall of the process (see Receiver.SetLineLog).
+	LineLog func(string)
 }
 
 func DefaultSessionOptions() SessionOptions {
@@ -111,6 +113,7 @@ func NewSession(key, session []byte, options SessionOptions) (*Session, error) {
 		return nil, err
 	}
 	r.SetVersion(options.Version)
+	r.SetLineLog(options.LineLog)
 	r.SetStateFunc(options.State)
 	r.SetLoadFunc(options.Load)
 	if err := r.SetGatewayProvisioning(options.GatewayProvisioning); err != nil {

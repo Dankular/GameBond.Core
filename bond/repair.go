@@ -427,3 +427,15 @@ func (s *Sender) repairLife() time.Duration {
 	}
 	return life
 }
+
+// everyLineDown reports whether every known line is BFD-down right now (false with no lines).
+func (s *Sender) everyLineDown() bool {
+	n := 0
+	for _, p := range s.r.paths {
+		n++
+		if !p.bfdDown() {
+			return false
+		}
+	}
+	return n > 0
+}

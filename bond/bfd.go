@@ -1,6 +1,7 @@
 package bond
 
 import (
+	"fmt"
 	"math"
 	"time"
 )
@@ -20,6 +21,9 @@ const (
 	// or satellite line whose frames stall for 100 ms now and then is not declared down each time.
 	bfdDetectMin = bfdMultiplier * bfdInterval
 	bfdDetectMax = 500 * time.Millisecond
+	// bfdStallGraceMax bounds how long a stall of this process can excuse silence: a line silent this long is down
+	// whatever the loop was doing, so a loop that keeps stalling can never hide a dead line.
+	bfdStallGraceMax = 2 * time.Second
 	// gapPeakHalfLife is how fast the remembered longest gap fades.
 	gapPeakHalfLife = 5 * time.Second
 	// slowPeakHalfLife is the slow memory of the longest gap, kept for the status. Detection does not use it:
@@ -115,6 +119,42 @@ func (p *receivePath) fadedGapPeak(now time.Time) time.Duration {
 	return time.Duration(float64(p.gapPeak) * math.Exp2(-float64(age)/float64(gapPeakHalfLife)))
 }
 
+// noteRun is the stall check. The packet loop reaches the receiver many times a second, so a gap longer than the BFD
+// detect time between two visits means this process did not run (a long GC pause, scheduler starvation, a stalled host),
+// and any line then looks silent although the frames are sitting in the socket buffer. Silence is therefore measured from
+// the moment the loop resumed (see bfdHears): a line is declared down only when its replies are missing AND this side was
+// running to hear them. A real failure is still found one detect time after the loop resumes.
+func (r *Receiver) noteRun(now time.Time) {
+	last := r.lastRun
+	r.lastRun = now
+	if last.IsZero() || !now.After(last) {
+		return
+	}
+	gap := now.Sub(last)
+	if gap < bfdDetectMin {
+		return
+	}
+	r.stallResume = now
+	for _, p := range r.paths {
+		p.stallResume = now
+	}
+	r.stats.LoopStalls++
+	if ms := float64(gap) / float64(time.Millisecond); ms > r.stats.LoopStallMaxMS {
+		r.stats.LoopStallMaxMS = ms
+	}
+	if r.outages != nil {
+		r.outages.Record(now, -1, OutageProcessStall, "", gap)
+	}
+	if r.lineLog != nil {
+		r.lineLog(fmt.Sprintf("process stall %.0f ms", float64(gap)/float64(time.Millisecond)))
+	}
+}
+
+// stalledRecently reports whether the loop resumed from a stall of its own within d.
+func (r *Receiver) stalledRecently(now time.Time, d time.Duration) bool {
+	return !r.stallResume.IsZero() && now.Sub(r.stallResume) < d
+}
+
 // bfdLimit is how long the path may be silent before it counts as not heard.
 func (p *receivePath) bfdLimit(now time.Time) time.Duration {
 	limit := p.fadedGapPeak(now) * 3 / 2
@@ -139,6 +179,9 @@ func (p *receivePath) bfdHears(now time.Time) bool {
 	latest := p.bfd.rx
 	if p.last.After(latest) {
 		latest = p.last
+	}
+	if p.stallResume.After(latest) && now.Sub(latest) < bfdStallGraceMax {
+		latest = p.stallResume
 	}
 	return now.Sub(latest) < p.bfdLimit(now)
 }
@@ -167,15 +210,21 @@ func (r *Receiver) bfdEvaluate(p *receivePath, now time.Time) {
 			r.stats.BFDDown++
 			b.failed = true
 			b.downs++
-			if now.Sub(b.lastDown) > bfdFlapWindow {
-				b.flaps = 0
-			}
-			b.flaps++
-			b.lastDown = now
 			b.cause = "peer_not_hearing_us"
 			if !p.bfdHears(now) {
 				b.cause = "silence"
 			}
+			if b.cause == "peer_not_hearing_us" && r.stalledRecently(now, time.Second) {
+				// The peer stopped hearing us because this process did not run; that is not the line flapping, so
+				// it does not lengthen the hold-down.
+				b.cause = "local_stall"
+			} else {
+				if now.Sub(b.lastDown) > bfdFlapWindow {
+					b.flaps = 0
+				}
+				b.flaps++
+			}
+			b.lastDown = now
 		}
 		b.up, b.goodSince = false, time.Time{}
 	case b.up:
