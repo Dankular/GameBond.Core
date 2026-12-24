@@ -74,6 +74,7 @@ type Classifier struct {
 	flows, fragments         map[string]*learnedPolicy
 	priorityHosts            map[[4]byte]bool
 	hostMax                  int // largest device UDP packet that is game-priority
+	dnsPriority              bool
 	flowOrder, fragmentOrder list.List
 	// mu serialises the caches and the host list. The L3 tunnel path and the L2 bridge classify from
 	// different goroutines through one Classifier; the maps and lists below are not safe unshared, and an
@@ -86,6 +87,9 @@ type Classifier struct {
 // voice ports, so port lists cannot identify it. DNS and QUIC/HTTPS UDP stay
 // ordinary. The classifier is safe for concurrent use.
 // SetPriorityHostMax overrides PriorityHostMaxPacket (0 keeps the default).
+// SetDNSPriority files UDP DNS under DNSTag. It is off by default so Classify keeps matching the reference vectors.
+func (c *Classifier) SetDNSPriority(on bool) { c.mu.Lock(); c.dnsPriority = on; c.mu.Unlock() }
+
 func (c *Classifier) SetPriorityHostMax(n int) { c.mu.Lock(); c.hostMax = n; c.mu.Unlock() }
 
 func (c *Classifier) hostLimit() int {
@@ -111,6 +115,20 @@ func (c *Classifier) SetPriorityHosts(hosts []netip.Addr) {
 // updates, so the bound is the tunnel MTU: every UDP packet of the device
 // (except DNS and QUIC/HTTPS) is game-priority.
 const PriorityHostMaxPacket = 1280
+
+// DNSTag is the class of UDP DNS. A lookup is a few dozen bytes whose loss stalls whatever waits on it for a
+// full resolver retry, so it must not queue behind rate-held bulk, where the default 100 ms age limit drops it.
+// Priority packets skip the rate pacer, and a duplicate on every line costs a few bytes.
+const DNSTag byte = 53
+
+var dnsPolicy = QueuePolicy{Priority: true, Replicate: true, MaxAgeMS: 250, Capacity: 128}
+
+// dnsMaxPacket keeps oversize UDP answers (rare, EDNS) out of the priority queue.
+const dnsMaxPacket = 512
+
+func isDNSQuery(info IPv4Info) bool {
+	return info.Protocol == 17 && info.HasPorts && info.Length <= dnsMaxPacket && (info.SourcePort == 53 || info.DestinationPort == 53)
+}
 
 func (c *Classifier) hostUDP(info IPv4Info) bool {
 	if len(c.priorityHosts) == 0 || info.Protocol != 17 || !info.HasPorts {
@@ -197,6 +215,11 @@ func learn(cache map[string]*learnedPolicy, order *list.List, key string, tag by
 }
 func (c *Classifier) policyFor(tag byte) QueuePolicy {
 	policy := c.policy(tag)
+	if tag == DNSTag {
+		if _, ok := c.policies[tag]; !ok {
+			policy = dnsPolicy
+		}
+	}
 	if c.qos.Enabled {
 		switch tag {
 		case 18:
@@ -219,6 +242,9 @@ func (c *Classifier) Classify(info IPv4Info, now time.Time) Classification {
 	if info.Protocol == 17 && info.HasPorts && (c.ports[info.SourcePort] || c.ports[info.DestinationPort]) || c.priorityHost(info) {
 		tag = 46
 		reason = "game_port"
+	}
+	if tag == 0 && c.dnsPriority && isDNSQuery(info) {
+		tag, reason = DNSTag, "dns"
 	}
 	if info.PolicyFlow != "" {
 		expireLearned(c.flows, &c.flowOrder, now)
