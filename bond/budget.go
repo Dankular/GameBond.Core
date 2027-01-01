@@ -84,6 +84,15 @@ func (b *Budget) Bloated(now float64) bool { return b.bloatUntil > now }
 // BaseRTTWindow is the seconds per bucket of the decaying delay baseline.
 const BaseRTTWindow = 10.0
 
+// SlowBaseRTTWindow is the seconds per bucket of the slow baseline: the smallest round trip seen in the last one to
+// two windows. The fast baseline above forgets in 10 to 20 seconds, so a path that never lets its queue drain soon
+// reads its own queue as its base and the controller stops seeing it; this one remembers long enough to keep seeing it.
+const SlowBaseRTTWindow = 60.0
+
+// deepQueue is the queueing delay above the slow baseline that is judged against that baseline instead of the fast one.
+// TCP filling a buffer sits well below it; a path that holds this much for tens of seconds is buried.
+const deepQueue = .25
+
 // Budget preserves the Python PathBudget's units and authenticated-feedback
 // growth gates. All times are caller-supplied monotonic seconds; it never waits.
 type Budget struct {
@@ -93,6 +102,8 @@ type Budget struct {
 	// baseCur/basePrev are the minima of the current and previous window.
 	rttVar, baseCur, basePrev, baseStarted  float64
 	hasBaseCur, hasBasePrev, hasBaseStarted bool
+	slowCur, slowPrev, slowStarted          float64
+	hasSlowCur, hasSlowPrev, hasSlowStarted bool
 	hasMin, hasSent, hasAck                 bool
 	lastSent, lastAck                       uint64
 	lastAckAt                               float64 // time of the last accepted acknowledgement
@@ -189,8 +200,38 @@ func (b *Budget) AckStalled(now, limit float64) bool {
 	return now-front.Value.(budgetPending).at > limit && now-b.lastAckAt > limit
 }
 
+// windowQueueAllowance is how much queueing delay above the base RTT the window may hold. The window follows the
+// round trip so a long or jittery path can keep its pipe full, but the round trip it follows includes the queue the
+// window itself builds: without a bound, a deeper queue grants a larger window, which builds a deeper queue. A path
+// whose bottleneck was slower than its rate measured 700 ms of standing queue that way.
+const windowQueueAllowance = .15
+
+// windowRTT is the round trip the window is sized from: the smoothed round trip, but never more than the base round
+// trip plus windowQueueAllowance.
+func (b *Budget) windowRTT() float64 {
+	rtt := b.rawSRTT
+	if base, ok := b.baseRTT(); ok {
+		rtt = math.Min(rtt, base+windowQueueAllowance)
+	}
+	return rtt
+}
+
+// baseRTT is the smallest round trip seen recently: the minimum over the fast and the slow baselines.
+func (b *Budget) baseRTT() (float64, bool) {
+	base, ok := 0., false
+	for _, c := range [...]struct {
+		v  float64
+		ok bool
+	}{{b.baseCur, b.hasBaseCur}, {b.basePrev, b.hasBasePrev}, {b.slowCur, b.hasSlowCur}, {b.slowPrev, b.hasSlowPrev}} {
+		if c.ok && (!ok || c.v < base) {
+			base, ok = c.v, true
+		}
+	}
+	return base, ok
+}
+
 func (b *Budget) Window() int {
-	return int(math.Max(6000, math.Min(b.windowCap, b.rate*math.Max(.02, b.rawSRTT)*2)))
+	return int(math.Max(6000, math.Min(b.windowCap, b.rate*math.Max(.02, b.windowRTT())*2)))
 }
 func (b *Budget) RateMbps() float64 { return b.rate / 125000 }
 func (b *Budget) pressure(now float64, active *bool) {
@@ -542,6 +583,13 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 	if !b.hasBaseCur || sample < b.baseCur {
 		b.baseCur, b.hasBaseCur = sample, true
 	}
+	if !b.hasSlowStarted || now-b.slowStarted >= SlowBaseRTTWindow {
+		b.slowPrev, b.hasSlowPrev = b.slowCur, b.hasSlowCur
+		b.hasSlowCur, b.slowStarted, b.hasSlowStarted = false, now, true
+	}
+	if !b.hasSlowCur || sample < b.slowCur {
+		b.slowCur, b.hasSlowCur = sample, true
+	}
 	b.rttSamples++
 	b.rtoBackoff = math.Max(1, b.rtoBackoff/2)
 	for b.order.Len() > 0 {
@@ -589,6 +637,11 @@ func (b *Budget) Acknowledge(sequence, delivered uint64, now float64, delayUS ui
 	base := b.baseCur
 	if b.hasBasePrev && (!b.hasBaseCur || b.basePrev < base) {
 		base = b.basePrev
+	}
+	// The fast baseline forgets within 20 seconds, so a queue that never drains becomes the base and vanishes from view.
+	// A queue this deep is never ordinary: judge it against the slow baseline instead.
+	if slow, ok := b.baseRTT(); ok && b.srtt-slow > deepQueue {
+		base = math.Min(base, slow)
 	}
 	delayFloor, delayVar, busy := .025, 4.0, !b.appLimited
 	if b.delayAssertive {
