@@ -10,6 +10,12 @@ import (
 // sender is saturated, so it sends exactly as fast as the budget allows. It returns the budget, the queueing delay in
 // seconds at the end of the run and the mean queueing delay over its last quarter.
 func bottleneckRun(t *testing.T, startMbps, capMbps, crossMbps, rtt, end float64) (*Budget, float64, float64) {
+	b, left, mean, _ := bottleneckRunTimed(t, startMbps, capMbps, crossMbps, rtt, end)
+	return b, left, mean
+}
+
+// bottleneckRunTimed also returns the seconds during which the queue held more than 250 ms.
+func bottleneckRunTimed(t *testing.T, startMbps, capMbps, crossMbps, rtt, end float64) (*Budget, float64, float64, float64) {
 	t.Helper()
 	b, err := NewBudget(startMbps, 300)
 	if err != nil {
@@ -27,7 +33,7 @@ func bottleneckRun(t *testing.T, startMbps, capMbps, crossMbps, rtt, end float64
 	service := capMbps * 125000
 	cross := crossMbps * 125000
 	now, free := 0.0, 0.0 // free: when the bottleneck finishes what it holds
-	var sum, n float64
+	var sum, n, deep float64
 	var last float64
 	for now < end {
 		if len(queue) > 0 && (len(b.pending) >= b.pendingCap || b.inflight+size > math.Max(size, float64(b.Window()))) {
@@ -48,6 +54,9 @@ func bottleneckRun(t *testing.T, startMbps, capMbps, crossMbps, rtt, end float64
 			start := math.Max(now, free)
 			free = start + float64(size+28)/service
 			queue = append(queue, inflight{seq, free + rtt, size})
+			if start-now > .25 {
+				deep += float64(size+28) / b.rate
+			}
 			if now > end*.75 {
 				sum += start - now
 				n++
@@ -65,7 +74,7 @@ func bottleneckRun(t *testing.T, startMbps, capMbps, crossMbps, rtt, end float64
 	if n > 0 {
 		mean = sum / n
 	}
-	return b, math.Max(0, free-now), mean
+	return b, math.Max(0, free-now), mean, deep
 }
 
 // A 14 Mbit/s path (the Starlink line, measured at the exit) must not be left holding a standing queue of hundreds of
@@ -77,5 +86,15 @@ func TestSaturatedSlowPathDoesNotHoldAStandingQueue(t *testing.T) {
 		if mean > .15 {
 			t.Errorf("cross %.0f: mean standing queue %.0f ms over the last quarter", cross, mean*1000)
 		}
+	}
+}
+
+// Unsaturating a buried line: the startup burst at 100 Mbit/s into a 14 Mbit/s line builds a deep queue; it must be
+// emptied in seconds, not left to bleed out 10% per two round trips (the exit held 700 ms for minutes).
+func TestBuriedPathDrainsQuickly(t *testing.T) {
+	_, _, _, deep := bottleneckRunTimed(t, 100, 14, 0, .035, 120)
+	t.Logf("queue above 250 ms for %.1f s", deep)
+	if deep > 2 {
+		t.Errorf("queue stayed above 250 ms for %.1f s", deep)
 	}
 }

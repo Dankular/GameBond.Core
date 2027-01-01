@@ -93,6 +93,11 @@ const SlowBaseRTTWindow = 60.0
 // TCP filling a buffer sits well below it; a path that holds this much for tens of seconds is buried.
 const deepQueue = .25
 
+// drainFactor is the share of its delivery rate a buried line is held to until its queue is gone. Sending below what
+// the line delivers is the only way a queue shrinks; the usual 10% cut every two round trips takes minutes to empty
+// several hundred milliseconds, and meanwhile every packet queued behind it is late.
+const drainFactor = .7
+
 // Budget preserves the Python PathBudget's units and authenticated-feedback
 // growth gates. All times are caller-supplied monotonic seconds; it never waits.
 type Budget struct {
@@ -786,6 +791,16 @@ func (b *Budget) measure(now float64) {
 	if b.startup && corroborated {
 		b.startup = false
 		b.startupExit = "loss"
+	}
+	if slow, ok := b.baseRTT(); ok && b.delayControl && b.deliveryRate >= bloatOwnLoad && b.srtt-slow > deepQueue && b.rate > b.deliveryRate*drainFactor {
+		// Buried: unsaturate the line. Cut below what it delivers so the queue empties, and grow no further this epoch.
+		b.rate = math.Max(b.minimum, b.deliveryRate*drainFactor)
+		b.lastBackoff = now
+		b.startup = false
+		b.resetEpoch(now)
+		b.delaySamples = 0
+		b.delayAbove, b.delayAboveSince = false, 0
+		return
 	}
 	if b.congestionEpochs >= 2 {
 		b.reduce(now)
